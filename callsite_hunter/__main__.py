@@ -1,0 +1,71 @@
+"""Command line: one subcommand per pipeline stage."""
+
+import argparse
+import logging
+import os
+import sys
+from collections import Counter
+
+from . import __version__
+from .collect import collect, run_analyzer
+from .nvd import NVDSearch
+from .workspace import DEFAULT_ROOT, Project, Workspace
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="callsite-hunter",
+        description="Find new call-site vulnerabilities by learning from a project's past CVE fixes.",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("--workdir", default=DEFAULT_ROOT, help=f"where results go (default: {DEFAULT_ROOT})")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    commands = parser.add_subparsers(dest="command", required=True, metavar="command")
+
+    p = commands.add_parser("collect", help="1. find the project's past CVEs and their fix commits")
+    p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
+    p.add_argument("--keyword", action="append", dest="keywords",
+                   help="NVD search keyword; repeat for more (default: the repository name)")
+    p.add_argument("--max-functions", type=int, default=3,
+                   help="skip fixes that change more functions than this (default: 3)")
+    p.add_argument("--refresh-nvd", action="store_true", help="search NVD again instead of using the cache")
+    p.add_argument("--skip-analyzer", action="store_true",
+                   help="only pick the fix commits; don't run CVE-Datasets-Analyzer")
+    return parser
+
+
+def cmd_collect(args):
+    project = Project.parse(args.project)
+    workspace = Workspace(project, args.workdir)
+    search = NVDSearch(api_key=os.environ.get("NVD_API_KEY") or None)
+    if not os.environ.get("NVD_API_KEY"):
+        logging.warning("NVD_API_KEY is not set; NVD searches are limited to one every 6 seconds")
+
+    candidates = collect(workspace, args.keywords or [project.repo], search, refresh_nvd=args.refresh_nvd)
+    chosen = sum(1 for c in candidates if c.chosen)
+    print(f"\n{project}: {len(candidates)} CVEs found, fix commit picked for {chosen}")
+    reasons = Counter(c.reason.split(":")[0] for c in candidates if c.reason)
+    for reason, count in reasons.most_common():
+        print(f"  skipped {count:3}  {reason}")
+    print(f"Details: {workspace.collect_dir / 'candidates.json'}")
+
+    if args.skip_analyzer or not chosen:
+        return 0
+    if not os.environ.get("GITHUB_TOKEN"):
+        logging.warning("GITHUB_TOKEN is not set; GitHub allows only 60 requests per hour")
+    return run_analyzer(workspace, args.max_functions)
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
+                        format="%(levelname)s %(message)s")
+    try:
+        return {"collect": cmd_collect}[args.command](args)
+    except ValueError as e:
+        logging.error("%s", e)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

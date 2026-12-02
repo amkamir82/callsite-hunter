@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "callsite-hunter"
+version = "0.1.0"
+description = "Find new call-site vulnerabilities in C/C++ by learning incorrect-usage patterns from past CVE patches"
+readme = "README.md"
+authors = [{ name = "AmirMahdi Kousheshi" }]
+requires-python = ">=3.10"
+dependencies = [
+    "requests>=2.28",
+    "cve-analyzer @ git+https://github.com/amkamir82/CVE-Datasets-Analyzer.git",
+]
+
+[project.optional-dependencies]
+dev = ["ruff>=0.5"]
+
+[project.scripts]
+callsite-hunter = "callsite_hunter.__main__:main"
+
+[tool.setuptools]
+packages = ["callsite_hunter"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]

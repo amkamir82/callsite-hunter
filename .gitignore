@@ -1,0 +1,11 @@
+# Pipeline results: clones, CVE data and findings. Findings may describe unpatched
+# vulnerabilities, so they must never be committed.
+/work/
+
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.ruff_cache/

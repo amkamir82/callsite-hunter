@@ -1,0 +1,86 @@
+# callsite-hunter
+
+Find new call-site vulnerabilities in C/C++ by learning incorrect-usage patterns from past CVE patches.
+
+A **call-site vulnerability** is a bug in how a function is called, not in the function itself:
+the caller ignores an error return value (type I) or passes arguments it never checked (type II).
+When a project fixes one such call, other calls to the same function, or to similar functions,
+often have the same mistake. callsite-hunter learns the mistake from the fix and looks for it
+in the project's latest code. It is based on the SimCall approach.
+
+> **Status:** early development. Stage 1 (collect) works; the other stages are being built.
+
+## Pipeline
+
+```
+1 Collect ─► 2 Select ─► 3 Graph & scan ─► 4 Triage ─► 5 Verify ─► 6 Report
+  past CVEs    call-site    latest version     human       fuzzing     human-approved,
+  and fixes    fixes and    of the project     review      in a local  coordinated
+               the pattern                                 sandbox     disclosure
+```
+
+| Stage | Command | Status |
+|---|---|---|
+| 1. Collect: find the project's CVEs and their fix commits | `callsite-hunter collect` | ✅ |
+| 2. Select: keep call-site fixes, learn the incorrect-usage pattern | | planned |
+| 3. Graph & scan: build a code property graph, find matching call sites | | planned |
+| 4. Triage: rank findings for review | | planned |
+| 5. Verify: fuzz findings to confirm them | | planned |
+| 6. Report: draft reports for maintainers | | planned |
+
+Each stage writes its results to `work/<owner>__<repo>/<stage>/`, so a stage can be rerun or
+inspected without redoing the ones before it.
+
+## Setup
+
+Requires Python 3.10+ and git.
+
+```sh
+pip install -e .
+export GITHUB_TOKEN=<token>      # recommended: 5,000 GitHub requests/hour instead of 60
+export NVD_API_KEY=<key>         # optional: faster NVD searches (free at nvd.nist.gov)
+```
+
+## Stage 1: collect
+
+```sh
+callsite-hunter collect libgd/libgd --keyword libgd --keyword "GD Graphics Library"
+```
+
+1. Clones the project (file contents are fetched only when needed).
+2. Finds its CVEs in two places: NVD records whose references link to a commit in the project,
+   and commit messages that name a CVE.
+3. Picks one fix commit per CVE. A fix must change a C/C++ source file outside the tests.
+   When there are several, commits on the default branch win over backports, then commits NVD
+   links to; the same patch on several branches counts once. A merge commit linked from NVD
+   stands for the commits of its pull request.
+4. Runs [CVE-Datasets-Analyzer](https://github.com/amkamir82/CVE-Datasets-Analyzer) on the fixes
+   to get each changed file and function before and after the fix, labeled with NVD data.
+
+`--keyword` sets the NVD search words (default: the repository name). `--skip-analyzer` stops
+after step 3. NVD results are cached; `--refresh-nvd` searches again.
+
+Output in `work/<owner>__<repo>/1-collect/`:
+
+| File | Content |
+|---|---|
+| `candidates.json` | every CVE found, its commits and where they came from, the chosen fix or why none was chosen |
+| `skipped.tsv` | CVEs without a usable fix commit, and why |
+| `all_result.json` | the chosen fixes, in CVE-Datasets-Analyzer's input format |
+| `analyzer/final/<CVE>/` | the analyzer's output: code before and after the fix, the patch, `info.json` |
+
+## Responsible use
+
+callsite-hunter is meant to help maintainers fix bugs. Findings that may be security
+vulnerabilities must be reported privately to the project (its security policy, a GitHub
+private security advisory or its security contact) and kept private until a fix is released.
+Never commit findings to a public repository: the `work/` folder is git-ignored for this reason.
+Run fuzzing only on your own machine against code you have built yourself.
+
+## Development
+
+```sh
+pip install -e ".[dev]"
+python -m unittest      # tests need no network
+ruff check .
+```
