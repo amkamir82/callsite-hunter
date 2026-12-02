@@ -45,8 +45,14 @@ class FunctionFix:
         post_conditions = [(cond, stmt) for cond, stmt in cs.conditions(self.post)]
         pre_texts = Counter(cs.norm(cs.text(c)) for c, _ in pre_conditions)
         post_texts = Counter(cs.norm(cs.text(c)) for c, _ in post_conditions)
-        # Conditions the fix added or changed, and the ones it removed or changed.
-        self.new_conditions = _only_in(post_conditions, pre_texts)
+        # Conditions the fix added or changed, and the ones it removed or changed. Conditions
+        # that are new only because the fix added #if/#ifdef branches around them are portability
+        # changes, not checks, and are left out.
+        pre_directives = {cs.directive(n) for n in cs.walk(self.pre) if cs.is_preprocessor_branch(n)}
+        self.new_conditions = [
+            (c, st) for c, st in _only_in(post_conditions, pre_texts)
+            if not any(cs.is_preprocessor_branch(a) and cs.directive(a) not in pre_directives
+                       for a in cs.ancestors(c))]
         self.removed_conditions = _only_in(pre_conditions, post_texts)
 
     def existed_before(self, call):
@@ -125,7 +131,7 @@ class FunctionFix:
             for call in guarded:
                 if not cs.is_top_call(call) or not self.existed_before(call):
                     continue
-                args = cs.arguments(call)
+                args, arg_nodes = cs.arguments(call), cs.argument_nodes(call)
                 critical = {i: sorted(t for t in checked if cs.mentions(a, t)) for i, a in enumerate(args)}
                 critical = {i: ts for i, ts in critical.items() if ts}
                 if critical:
@@ -135,7 +141,7 @@ class FunctionFix:
                         "call": {"line": cs.line(call), "text": cs.text(call)},
                         "guard": {"kind": kind, "condition": cs.text(cond),
                                   "line": cs.line(cond), "on_failure": failure},
-                        "critical_args": [{"index": i, "checked": ts} for i, ts in critical.items()],
+                        "critical_args": [_critical(i, ts, arg_nodes[i]) for i, ts in critical.items()],
                     })
         return found
 
@@ -220,6 +226,14 @@ def select(collect_dir, out_dir):
     (out_dir / "fixes.tsv").write_text("cve\tverdict\ttype\tcallees\treason\n"
                                        + "".join("\t".join(r) + "\n" for r in rows))
     return rows, ordered
+
+
+def _critical(index, checked, node):
+    """A checked argument: what the check looks at, and the arithmetic it protects."""
+    entry = {"index": index, "checked": checked, "shape": cs.arg_shape(node)}
+    if "*" in entry["shape"]:
+        entry["factors"] = cs.variable_factors(node)
+    return entry
 
 
 def _only_in(conditions, other_texts):
@@ -331,8 +345,7 @@ def _shape(pattern):
         compared = check["compared_to"] or {}
         return ("I", pattern["callee"], tuple(check["value"].values()), check["operator"],
                 compared.get("kind"), compared.get("index", cs.norm(compared.get("text", ""))))
-    return ("II", pattern["callee"], cs.norm(pattern["guard"]["condition"]),
-            tuple(a["index"] for a in pattern["critical_args"]))
+    return ("II", pattern["callee"])
 
 
 def _group(patterns):
@@ -343,12 +356,24 @@ def _group(patterns):
         example = {k: p.pop(k) for k in ("function", "call", "check", "guard") if k in p}
         group = groups.setdefault(key, {**p, **example, "examples": []})
         group["examples"].append(example)
+        if p["type"] == "II" and group is not None and group.get("critical_args") is not p["critical_args"]:
+            # Same callee guarded by several checks: the union of the arguments they check.
+            merged = {a["index"]: a for a in group["critical_args"]}
+            for a in p["critical_args"]:
+                if a["index"] in merged:
+                    old = merged[a["index"]]
+                    merged[a["index"]] = {**old, "checked": sorted(set(old["checked"]) | set(a["checked"])),
+                                          "shape": sorted(set(old["shape"]) | set(a["shape"]))}
+                    if "factors" in old or "factors" in a:
+                        merged[a["index"]]["factors"] = max(old.get("factors", 0), a.get("factors", 0))
+                else:
+                    merged[a["index"]] = a
+            group["critical_args"] = [merged[i] for i in sorted(merged)]
     for group in groups.values():
+        # The rule (check or guard) stays on the pattern, from its first example; more call
+        # sites the same rule was learned from are listed in examples.
         if len(group["examples"]) == 1:
             group.pop("examples")
-        else:
-            for key in ("function", "call", "check", "guard"):
-                group.pop(key, None)
     return list(groups.values())
 
 

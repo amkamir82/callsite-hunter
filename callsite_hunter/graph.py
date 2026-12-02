@@ -1,0 +1,275 @@
+"""Our graph layer: the code property graph of each function, independent of the backend.
+
+A backend (Joern today, maybe LLVM later) exports functions in this JSON shape:
+
+  {"methods": [{
+      "name": "read_header_tga", "file": "src/gd_tga.c", "line": 150,
+      "parameters": [{"name": "ctx", "type": "gdIOCtx*", "index": 1}],
+      "entry": 1, "exit": 2,
+      "nodes": [{"id": 7, "label": "CALL", "code": "gdGetBuf(...)", "name": "gdGetBuf",
+                 "line": 194, "arg_index": -1, "type": "int"}],
+      "ast": [[parent, child], ...],       # syntax tree, children in order
+      "cfg": [[from, to], ...],            # control flow between expressions
+      "ddg": [[from, to, "variable"], ...],  # a definition of variable reaching a use
+      "conditions": [[control_structure, condition_root], ...]
+  }]}
+
+Node labels follow Joern's: CALL (including operators such as `<operator>.assignment`),
+IDENTIFIER, LITERAL, FIELD_IDENTIFIER, CONTROL_STRUCTURE, RETURN, BLOCK, METHOD, METHOD_RETURN.
+"""
+
+import json
+import re
+
+ASSIGNMENT = "<operator>.assignment"
+ADDRESS_OF = "<operator>.addressOf"
+INDIRECTION = "<operator>.indirection"
+CAST = "<operator>.cast"
+SIZEOF = "<operator>.sizeOf"
+
+
+def norm(code):
+    return re.sub(r"\s+", "", code or "")
+
+
+class Method:
+    def __init__(self, data):
+        self.name = data["name"]
+        self.signature = data.get("signature", "")
+        self.file = data.get("file", "")
+        self.line = data.get("line")
+        self.parameters = data.get("parameters", [])
+        self.entry, self.exit = data["entry"], data["exit"]
+        self.nodes = {n["id"]: n for n in data["nodes"]}
+        self.children, self.parent = {}, {}
+        for parent, child in data.get("ast", []):
+            self.children.setdefault(parent, []).append(child)
+            self.parent[child] = parent
+        for kids in self.children.values():
+            kids.sort(key=lambda c: self.nodes.get(c, {}).get("order", 0))
+        self.succ, self.pred = {}, {}
+        for a, b in data.get("cfg", []):
+            self.succ.setdefault(a, []).append(b)
+            self.pred.setdefault(b, []).append(a)
+        self.ddg_out, self.ddg_in = {}, {}
+        for a, b, var in data.get("ddg", []):
+            self.ddg_out.setdefault(a, []).append((b, var))
+            self.ddg_in.setdefault(b, []).append((a, var))
+        self.condition_of = {cond: ctrl for ctrl, cond in data.get("conditions", [])}
+        self.constants = {}  # the project's constant macros and their values, set by the scan
+        self._dom = None
+
+    # ---- syntax ----
+
+    def node(self, nid):
+        return self.nodes[nid]
+
+    def code(self, nid):
+        return self.nodes[nid].get("code", "")
+
+    def calls(self, name=None):
+        return [nid for nid, n in self.nodes.items()
+                if n["label"] == "CALL" and (name is None or n.get("name") == name)]
+
+    def arguments(self, call):
+        """The call's arguments in order (index 0 = first argument)."""
+        args = [c for c in self.children.get(call, []) if self.nodes[c].get("arg_index", 0) >= 1]
+        return sorted(args, key=lambda c: self.nodes[c]["arg_index"])
+
+    def descendants(self, nid):
+        stack, out = [nid], []
+        while stack:
+            n = stack.pop()
+            out.append(n)
+            stack.extend(self.children.get(n, []))
+        return out
+
+    def ancestors(self, nid):
+        while nid in self.parent:
+            nid = self.parent[nid]
+            yield nid
+
+    def is_operator(self, nid):
+        n = self.nodes[nid]
+        return n["label"] == "CALL" and n.get("name", "").startswith("<operator")
+
+    def enclosing_condition(self, nid):
+        """(control structure, condition root) if the node is inside a condition, else None."""
+        for anc in [nid, *self.ancestors(nid)]:
+            if anc in self.condition_of:
+                return self.condition_of[anc], anc
+        return None
+
+    def is_macro_block(self, nid):
+        """A macro use is a CALL whose BLOCK child holds the expansion: `ReadOK(f, b, n)` ->
+        CALL ReadOK -> BLOCK -> `gdGetBuf(b, n, f) == n`. The block passes its value on."""
+        parent = self.parent.get(nid)
+        return (self.nodes[nid]["label"] == "BLOCK" and parent is not None
+                and self.nodes[parent]["label"] == "CALL")
+
+    def is_transparent(self, nid):
+        """Nodes a value passes through unchanged: casts, macro uses and their expansion blocks."""
+        n = self.nodes[nid]
+        if n.get("name") == CAST or self.is_macro_block(nid):
+            return True
+        return n["label"] == "CALL" and any(self.is_macro_block(c) for c in self.children.get(nid, []))
+
+    def value_parent(self, call):
+        """Where the call's value goes, skipping casts and macros: (parent, child on the way)."""
+        child = call
+        parent = self.parent.get(call)
+        while parent is not None and self.is_transparent(parent):
+            child, parent = parent, self.parent.get(parent)
+        return parent, child
+
+    def terms(self, nid):
+        """Normalized codes of the identifiers, field accesses and indirections in a subtree."""
+        out = set()
+        for d in self.descendants(nid):
+            n = self.nodes[d]
+            if n["label"] == "IDENTIFIER" or (n["label"] == "CALL" and n.get("name") in (
+                    "<operator>.fieldAccess", "<operator>.indirectFieldAccess",
+                    "<operator>.indirectIndexAccess", INDIRECTION)):
+                out.add(norm(n.get("code")))
+        return out
+
+    def is_constant(self, nid):
+        """No variables at all: literals, sizeof, enum-like ALL_CAPS names and the project's
+        own constant macros (`#define gdMaxColors 256`)."""
+        stack = [nid]
+        while stack:
+            d = stack.pop()
+            n = self.nodes[d]
+            if n.get("name") == SIZEOF:
+                continue
+            name = n.get("name", "")
+            if n["label"] == "IDENTIFIER" and not (re.fullmatch(r"[A-Z_][A-Z0-9_]*", name)
+                                                   or name in self.constants):
+                return False
+            if n["label"] == "CALL" and not self.is_operator(d) and not name.isupper() \
+                    and not self.is_transparent(d):
+                return False
+            stack.extend(self.children.get(d, []))
+        return True
+
+    def constant_value(self, nid):
+        """The integer value of a constant expression node, or None: literals, the project's
+        macros, sizeof of a type or array, and arithmetic on those."""
+        from .constants import evaluate, type_size
+        nid = self.strip(nid)
+        n = self.nodes[nid]
+        if n["label"] == "LITERAL":
+            return evaluate(n.get("code", ""))
+        if n["label"] == "IDENTIFIER":
+            return self.constants.get(n.get("name")) if isinstance(self.constants, dict) else None
+        if n.get("name") == SIZEOF:
+            args = self.arguments(nid) or self.children.get(nid, [])
+            if args:
+                target = self.nodes[args[0]]
+                return type_size(target.get("type") or "") or type_size(target.get("code", ""))
+            inner = re.sub(r"^sizeof\s*\(?|\)?$", "", n.get("code", "")).strip()
+            return type_size(inner)
+        ops = {"<operator>.addition": "+", "<operator>.subtraction": "-",
+               "<operator>.multiplication": "*", "<operator>.division": "/",
+               "<operator>.shiftLeft": "<<"}
+        if n.get("name") in ops:
+            values = [self.constant_value(a) for a in self.arguments(nid)]
+            if len(values) == 2 and None not in values:
+                return evaluate(f"{values[0]} {ops[n['name']]} {values[1]}")
+        return None
+
+    def strip(self, nid):
+        """The node without casts around it."""
+        while self.nodes[nid].get("name") == CAST:
+            args = self.arguments(nid)
+            if not args:
+                break
+            nid = args[-1]
+        return nid
+
+    # ---- control flow ----
+
+    def cfg_node(self, nid):
+        """The CFG node standing for a syntax node: the node itself, or its last-evaluated part."""
+        if nid in self.succ or nid in self.pred:
+            return nid
+        for d in reversed(self.descendants(nid)):
+            if d in self.succ or d in self.pred:
+                return d
+        return nid
+
+    def dominators(self):
+        """node -> set of nodes on every path from the function's entry to it."""
+        if self._dom is None:
+            self._dom = _dominators(self.entry, self.succ, self.pred)
+        return self._dom
+
+    def dominates(self, a, b):
+        return a in self.dominators().get(b, ())
+
+    def reachable(self, start):
+        seen, stack = set(), list(self.succ.get(start, []))
+        while stack:
+            n = stack.pop()
+            if n not in seen:
+                seen.add(n)
+                stack.extend(self.succ.get(n, []))
+        return seen
+
+    def branch_targets(self, condition_root):
+        """CFG successors of a condition: where the true and false branches start."""
+        return self.succ.get(self.cfg_node(condition_root), [])
+
+
+def _dominators(entry, succ, pred):
+    """Iterative dominator sets (Cooper, Harvey and Kennedy), over nodes reachable from entry."""
+    order, seen, stack = [], set(), [(entry, iter(succ.get(entry, [])))]
+    seen.add(entry)
+    while stack:  # reverse postorder via iterative DFS
+        node, it = stack[-1]
+        nxt = next(it, None)
+        if nxt is None:
+            stack.pop()
+            order.append(node)
+        elif nxt not in seen:
+            seen.add(nxt)
+            stack.append((nxt, iter(succ.get(nxt, []))))
+    order.reverse()
+    index = {n: i for i, n in enumerate(order)}
+    idom = {entry: entry}
+
+    def intersect(a, b):
+        while a != b:
+            while index[a] > index[b]:
+                a = idom[a]
+            while index[b] > index[a]:
+                b = idom[b]
+        return a
+
+    changed = True
+    while changed:
+        changed = False
+        for node in order[1:]:
+            preds = [p for p in pred.get(node, []) if p in idom]
+            if not preds:
+                continue
+            new = preds[0]
+            for p in preds[1:]:
+                new = intersect(p, new)
+            if idom.get(node) != new:
+                idom[node] = new
+                changed = True
+    dom = {}
+    for node in order:
+        chain, n = {node}, node
+        while idom.get(n, n) != n:
+            n = idom[n]
+            chain.add(n)
+        dom[node] = chain
+    return dom
+
+
+def load(path):
+    with open(path) as f:
+        data = json.load(f)
+    return [Method(m) for m in data["methods"]]

@@ -206,3 +206,73 @@ def pointer_parameters(root):
             if declarator is not None and declarator.type == "identifier":
                 names.add(text(declarator))
     return names
+
+
+ARITHMETIC = {"*", "+", "-", "<<"}
+
+
+def argument_nodes(call):
+    args = call.child_by_field_name("arguments")
+    return [a for a in args.named_children if a.type != "comment"] if args else []
+
+
+def is_constant_expr(node):
+    """Literals, sizeof and ALL_CAPS macros only."""
+    for n in walk(node):
+        if n.type == "identifier" and not re.fullmatch(r"[A-Z_][A-Z0-9_]*", text(n)):
+            return False
+        if n.type == "call_expression" and not callee(n).isupper():
+            return False
+        if n.type == "sizeof_expression":
+            continue
+    return True
+
+
+def arg_shape(node):
+    """The arithmetic in an argument that can overflow: `*`, `+`, `-`, `<<` on a variable."""
+    shapes = set()
+    for n in walk(node):
+        if n.type == "binary_expression":
+            op = text(n.child_by_field_name("operator"))
+            if op in ARITHMETIC and not (is_constant_expr(n.child_by_field_name("left"))
+                                         and is_constant_expr(n.child_by_field_name("right"))):
+                shapes.add(op)
+    return sorted(shapes)
+
+
+def variable_factors(node):
+    """Non-constant factors in the largest product of an expression (`w * 4 * h` -> 2)."""
+    best = 0
+    for n in walk(node):
+        if n.type != "binary_expression" or text(n.child_by_field_name("operator")) != "*":
+            continue
+        operands, stack = [], [n]
+        while stack:
+            x = stack.pop()
+            while x.type in ("parenthesized_expression", "cast_expression"):
+                x = x.named_children[-1]
+            if x.type == "binary_expression" and text(x.child_by_field_name("operator")) == "*":
+                stack += [x.child_by_field_name("left"), x.child_by_field_name("right")]
+            else:
+                operands.append(x)
+        best = max(best, sum(1 for o in operands if not is_constant_expr(o)))
+    return best
+
+
+PREPROCESSOR_BRANCHES = {"preproc_if", "preproc_ifdef", "preproc_else", "preproc_elif", "preproc_elifdef"}
+
+
+def is_preprocessor_branch(node):
+    return node.type in PREPROCESSOR_BRANCHES
+
+
+def directive(node):
+    """The first line of a preprocessor branch, e.g. `#ifdef NETWARE`."""
+    return norm(text(node).split("\n", 1)[0])
+
+
+def ancestors(node):
+    node = node.parent
+    while node is not None:
+        yield node
+        node = node.parent

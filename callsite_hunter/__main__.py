@@ -7,8 +7,10 @@ import sys
 from collections import Counter
 
 from . import __version__
+from .backends.joern import JoernError
 from .collect import collect, run_analyzer
 from .nvd import NVDSearch
+from .scan import scan
 from .select import select
 from .workspace import DEFAULT_ROOT, Project, Workspace
 
@@ -34,7 +36,24 @@ def build_parser():
                    help="only pick the fix commits; don't run CVE-Datasets-Analyzer")
     p = commands.add_parser("select", help="2. keep call-site fixes and learn their incorrect-usage patterns")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
+    p = commands.add_parser("scan", help="3. find call sites in the latest code that break a pattern")
+    p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
+    p.add_argument("--refresh", action="store_true", help="rebuild the graph even if it is up to date")
     return parser
+
+
+def cmd_scan(args):
+    workspace = Workspace(Project.parse(args.project), args.workdir)
+    if not (workspace.select_dir / "patterns.json").exists():
+        raise ValueError(f"no patterns in {workspace.select_dir}; run `select` first")
+    commit, summary, findings = scan(workspace, refresh=args.refresh)
+    print(f"\n{workspace.project} at {commit[:12]}:")
+    print(f"  {'pattern':18} type callee                 sites  ok  find weak skip")
+    for pid, kind, callee, c in summary:
+        print(f"  {pid:18} {kind:4} {callee:22} {sum(c.values()):5} {c['ok']:3} {c['finding']:5} "
+              f"{c['weak']:4} {c['skip']:4}")
+    print(f"{len(findings)} findings to triage: {workspace.scan_dir / 'findings.json'}")
+    return 0
 
 
 def cmd_select(args):
@@ -81,8 +100,9 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
     try:
-        return {"collect": cmd_collect, "select": cmd_select}[args.command](args)
-    except ValueError as e:
+        commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan}
+        return commands[args.command](args)
+    except (ValueError, JoernError) as e:
         logging.error("%s", e)
         return 2
 

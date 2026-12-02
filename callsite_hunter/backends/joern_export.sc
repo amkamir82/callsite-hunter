@@ -1,0 +1,78 @@
+// Export the functions that call any of the given callees, in callsite-hunter's graph schema
+// (see callsite_hunter/graph.py). Run: joern --script joern_export.sc --param cpgFile=...
+//   --param outFile=... --param callees=name1,name2
+import io.shiftleft.semanticcpg.language.*
+import io.shiftleft.codepropertygraph.generated.EdgeTypes
+import io.shiftleft.codepropertygraph.generated.nodes.*
+import java.io.PrintWriter
+
+def esc(s: String): String = {
+  val b = new StringBuilder("\"")
+  s.foreach {
+    case '"' => b.append("\\\"")
+    case '\\' => b.append("\\\\")
+    case '\n' => b.append("\\n")
+    case '\r' => b.append("\\r")
+    case '\t' => b.append("\\t")
+    case c if c < ' ' => b.append(f"\\u${c.toInt}%04x")
+    case c => b.append(c)
+  }
+  b.append("\"").toString
+}
+
+def nodeJson(n: StoredNode): String = {
+  val p = n.propertiesMap
+  def str(key: String): Option[String] = Option(p.get(key)).map(_.toString)
+  def int(key: String): Option[Int] = Option(p.get(key)).collect { case i: Integer => i.intValue }
+  val code = str("CODE").getOrElse("")
+  val shortCode = if (code.length > 400) code.take(400) + "..." else code
+  val fields = Seq(
+    Some(s"\"id\":${n.id}"),
+    Some(s"\"label\":${esc(n.label)}"),
+    Some(s"\"code\":${esc(shortCode)}"),
+    str("NAME").map(v => s"\"name\":${esc(v)}"),
+    int("LINE_NUMBER").map(v => s"\"line\":$v"),
+    int("ORDER").map(v => s"\"order\":$v"),
+    int("ARGUMENT_INDEX").map(v => s"\"arg_index\":$v"),
+    str("TYPE_FULL_NAME").map(v => s"\"type\":${esc(v)}"),
+    str("CONTROL_STRUCTURE_TYPE").map(v => s"\"control\":${esc(v)}")
+  ).flatten
+  fields.mkString("{", ",", "}")
+}
+
+@main def exec(cpgFile: String, outFile: String, callees: String, mode: String = "callers") = {
+  importCpg(cpgFile)
+  run.ossdataflow
+  val names = callees.split(",").map(_.trim).filter(_.nonEmpty).toSeq
+  // Functions that call a callee, and the callees' own definitions (for callee summaries).
+  val callers = if (mode == "definitions") List() else cpg.call.nameExact(names*).method.l
+  val definitions = cpg.method.nameExact(names*).isExternal(false).l
+  val methods = (callers ++ definitions).distinctBy(_.id).sortBy(m => (m.filename, m.lineNumber.getOrElse(0)))
+  val out = new PrintWriter(outFile, "UTF-8")
+  out.print("{\"methods\":[")
+  methods.zipWithIndex.foreach { case (m, i) =>
+    if (i > 0) out.print(",")
+    val nodes = (m :: m.methodReturn :: m.ast.l).distinctBy(_.id)
+    val ids = nodes.map(_.id).toSet
+    val ast = nodes.flatMap(n => n._astOut.filter(c => ids.contains(c.id)).map(c => s"[${n.id},${c.id}]"))
+    val cfg = nodes.flatMap(n => n._cfgOut.filter(c => ids.contains(c.id)).map(c => s"[${n.id},${c.id}]"))
+    val ddg = nodes.flatMap(n => n.outE(EdgeTypes.REACHING_DEF).filter(e => ids.contains(e.dst.id))
+      .map(e => s"[${n.id},${e.dst.id},${esc(String.valueOf(e.property))}]"))
+    val conditions = m.controlStructure.l.flatMap(c => c.condition.l.map(cond => s"[${c.id},${cond.id}]"))
+    val params = m.parameter.l.sortBy(_.index).map(p =>
+      s"{\"name\":${esc(p.name)},\"type\":${esc(p.typeFullName)},\"index\":${p.index}}")
+    out.print(s"{\"name\":${esc(m.name)},\"file\":${esc(m.filename)},\"line\":${m.lineNumber.getOrElse(0)},")
+    out.print(s"\"line_end\":${m.lineNumberEnd.getOrElse(0)},\"signature\":${esc(m.signature)},")
+    out.print(s"\"entry\":${m.id},\"exit\":${m.methodReturn.id},")
+    out.print(params.mkString("\"parameters\":[", ",", "],"))
+    out.print(nodes.map(nodeJson).mkString("\"nodes\":[", ",", "],"))
+    out.print(ast.mkString("\"ast\":[", ",", "],"))
+    out.print(cfg.mkString("\"cfg\":[", ",", "],"))
+    out.print(ddg.mkString("\"ddg\":[", ",", "],"))
+    out.print(conditions.mkString("\"conditions\":[", ",", "]"))
+    out.print("}")
+  }
+  out.print("]}")
+  out.close()
+  println(s"exported ${methods.size} methods to $outFile")
+}

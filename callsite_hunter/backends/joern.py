@@ -1,0 +1,103 @@
+"""Joern backend: parse C/C++ source into a code property graph and export our graph schema."""
+
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+EXPORT_SCRIPT = Path(__file__).with_name("joern_export.sc")
+DEFAULT_HOME = Path.home() / ".local" / "share" / "joern" / "joern-cli"
+
+
+class JoernError(Exception):
+    pass
+
+
+def joern_home():
+    """Where Joern is installed: $JOERN_HOME, ~/.local/share/joern/joern-cli, or on the PATH."""
+    if os.environ.get("JOERN_HOME"):
+        return Path(os.environ["JOERN_HOME"])
+    if (DEFAULT_HOME / "joern").exists():
+        return DEFAULT_HOME
+    found = shutil.which("joern")
+    if found:
+        return Path(found).resolve().parent
+    raise JoernError("Joern not found: install it (see README) or set JOERN_HOME")
+
+
+def _run(args, cwd, log_path):
+    with open(log_path, "a") as log:
+        result = subprocess.run(args, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+    if result.returncode != 0:
+        raise JoernError(f"{Path(args[0]).name} failed (exit {result.returncode}); see {log_path}")
+
+
+SOURCE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"}
+CONDITIONAL_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b(.*)$", re.MULTILINE)
+FEATURE_RE = re.compile(r"\b(?:HAVE|ENABLE|USE|WITH)_[A-Z0-9_]+\b")
+
+
+def feature_flags(src_dir):
+    """Feature macros the code tests (`#if HAVE_LIBZ`, `#ifdef ENABLE_GD_FORMATS`, ...).
+
+    Without a build there is no config.h, so these are all undefined and the code they guard
+    is dropped. Defining them all analyses every optional feature. Platform switches such as
+    _WIN32 are left alone.
+    """
+    flags = set()
+    for path in src_dir.rglob("*"):
+        if path.suffix.lower() in SOURCE_SUFFIXES and path.is_file():
+            for condition in CONDITIONAL_RE.findall(path.read_text(errors="replace")):
+                flags |= set(FEATURE_RE.findall(condition))
+    return sorted(flags)
+
+
+def include_dirs(src_dir):
+    """Every folder with header files, so the parser finds the project's own headers."""
+    dirs = {p.parent for p in src_dir.rglob("*.h") if p.is_file()}
+    return sorted(dirs)
+
+
+def parse(src_dir, cpg_path, log_path, defines=()):
+    """Build the code property graph of a source tree. No build of the project is needed."""
+    frontend = []
+    for name in defines:
+        frontend += ["--define", name if "=" in name else f"{name}=1"]
+    for folder in include_dirs(src_dir):
+        frontend += ["--include", str(folder.resolve())]
+    args = [str(joern_home() / "joern-parse"), str(src_dir.resolve()), "--language", "c",
+            "-o", str(cpg_path.resolve())]
+    if frontend:
+        args += ["--frontend-args", *frontend]
+    _run(args, cpg_path.parent, log_path.resolve())
+
+
+DEFINE_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+([^\n]*?)[ \t]*(?:/[*/].*)?$",
+                       re.MULTILINE)
+
+
+def constant_macros(src_dir):
+    """Macros #defined to a number or arithmetic on numbers, with their values:
+    `#define gdMaxColors 256` -> {"gdMaxColors": 256}."""
+    from ..constants import evaluate
+    values = {}
+    for path in src_dir.rglob("*"):
+        if path.suffix.lower() in SOURCE_SUFFIXES and path.is_file():
+            for name, body in DEFINE_RE.findall(path.read_text(errors="replace")):
+                value = evaluate(body)
+                if value is not None:
+                    values.setdefault(name, value)
+    return values
+
+
+def export(cpg_path, callees, out_path, log_path, mode="callers"):
+    """Export the functions that call one of the callees and the callees' definitions, in
+    callsite-hunter's graph schema. With mode="definitions", only the definitions."""
+    workdir = out_path.parent / "joern-workspace"
+    workdir.mkdir(parents=True, exist_ok=True)
+    _run([str(joern_home() / "joern"), "--script", str(EXPORT_SCRIPT),
+          "--param", f"cpgFile={cpg_path.resolve()}", "--param", f"outFile={out_path.resolve()}",
+          "--param", "callees=" + ",".join(sorted(callees)), "--param", f"mode={mode}"],
+         workdir, log_path.resolve())
+    shutil.rmtree(workdir, ignore_errors=True)

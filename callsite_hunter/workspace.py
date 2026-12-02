@@ -57,3 +57,7 @@ class Workspace:
     @property
     def select_dir(self):
         return self.dir / "2-select"
+
+    @property
+    def scan_dir(self):
+        return self.dir / "3-scan"

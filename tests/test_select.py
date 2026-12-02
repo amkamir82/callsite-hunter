@@ -81,7 +81,7 @@ class TypeTwoTest(unittest.TestCase):
                   " ch_res_ptr, vlen, ch_left);\n}").type_two()
         self.assertEqual(p["callee"], "vorbis_residue_decode")
         self.assertEqual(p["guard"]["kind"], "enclosing")
-        self.assertEqual(p["critical_args"], [{"index": 2, "checked": ["ch"]}])
+        self.assertEqual(p["critical_args"], [{"index": 2, "checked": ["ch"], "shape": []}])
 
     def test_early_exit_guard(self):
         [p] = fix("gdColorMatch(im, color, px, t);",
@@ -90,12 +90,13 @@ class TypeTwoTest(unittest.TestCase):
         self.assertEqual(p["guard"]["kind"], "early-exit")
         self.assertEqual(p["guard"]["on_failure"]["exit"], "return NULL")
         # im is only used to ask a property (gdImageTrueColor), so it isn't a checked argument
-        self.assertEqual(p["critical_args"], [{"index": 1, "checked": ["color"]}])
+        self.assertEqual(p["critical_args"], [{"index": 1, "checked": ["color"], "shape": []}])
 
     def test_predicate_call_checks_its_arguments(self):
         [p] = fix("buf = gdMalloc(gdImageSX(im) * 4);",
                   "if (overflow2(gdImageSX(im), 4)) return;\nbuf = gdMalloc(gdImageSX(im) * 4);").type_two()
-        self.assertEqual(p["critical_args"], [{"index": 0, "checked": ["gdImageSX(im)"]}])
+        self.assertEqual(p["critical_args"], [{"index": 0, "checked": ["gdImageSX(im)"], "shape": ["*"],
+                                                 "factors": 1}])
 
     def test_only_newly_checked_terms_count(self):
         # CVE-2016-9933: `border < 0` was already checked, the fix adds `color < 0`

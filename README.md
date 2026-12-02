@@ -8,7 +8,7 @@ When a project fixes one such call, other calls to the same function, or to simi
 often have the same mistake. callsite-hunter learns the mistake from the fix and looks for it
 in the project's latest code. It is based on the SimCall approach.
 
-> **Status:** early development. Stages 1 (collect) and 2 (select) work; the others are being built.
+> **Status:** early development. Stages 1–3 (collect, select, scan) work; the others are being built.
 
 ## Pipeline
 
@@ -23,7 +23,7 @@ in the project's latest code. It is based on the SimCall approach.
 |---|---|---|
 | 1. Collect: find the project's CVEs and their fix commits | `callsite-hunter collect` | ✅ |
 | 2. Select: keep call-site fixes, learn the incorrect-usage pattern | `callsite-hunter select` | ✅ |
-| 3. Graph & scan: build a code property graph, find matching call sites | | planned |
+| 3. Graph & scan: build a code property graph, find matching call sites | `callsite-hunter scan` | ✅ |
 | 4. Triage: rank findings for review | | planned |
 | 5. Verify: fuzz findings to confirm them | | planned |
 | 6. Report: draft reports for maintainers | | planned |
@@ -33,7 +33,14 @@ inspected without redoing the ones before it.
 
 ## Setup
 
-Requires Python 3.10+ and git.
+Requires Python 3.10+, git, and [Joern](https://joern.io) for stage 3 (it brings its own
+Java runtime). Install Joern into `~/.local/share/joern/joern-cli`, or set `JOERN_HOME`:
+
+```sh
+mkdir -p ~/.local/share/joern && cd ~/.local/share/joern
+curl -LO https://github.com/joernio/joern/releases/latest/download/joern-cli-linux-x86_64.zip
+unzip joern-cli-linux-x86_64.zip
+```
 
 ```sh
 pip install -e .
@@ -98,6 +105,52 @@ Output in `work/<owner>__<repo>/2-select/`:
 |---|---|
 | `patterns.json` | one pattern per callee and rule: type, the check (operator, what the return value is compared with, what happens on failure) or the guard and which arguments it checks, and the call sites it was learned from |
 | `fixes.tsv` | every fix: call-site or out of scope, and why |
+
+Stage 2 also learns checks on values a call writes through an argument
+(`gdGetInt(&idx.size, in); if (idx.size < 0)`), and leaves out conditions that are new only
+because the fix added `#if`/`#ifdef` branches.
+
+## Stage 3: graph and scan
+
+```sh
+callsite-hunter scan libgd/libgd
+```
+
+1. Exports the latest commit of the default branch.
+2. Builds its code property graph with Joern, without building the project. Feature macros the
+   code tests (`HAVE_*`, `ENABLE_*`, `USE_*`, `WITH_*`) are all defined, so optional code such as
+   `#if HAVE_LIBZ` is analysed too.
+3. Exports the functions that call a pattern's callee into callsite-hunter's own graph schema
+   (`callsite_hunter/graph.py`: syntax tree, control flow, data dependence). Another backend,
+   such as LLVM, can produce the same schema later.
+4. Checks every call of the callee against the pattern:
+
+| Pattern | A call site is fine when |
+|---|---|
+| return value | it is tested by a condition (also through a variable, a macro such as `ReadOK`, or `while ((n = f()) != EOF)`), compared like the fix did; a count compared with the requested size may instead be used as the count actually read (`used += n`) |
+| output argument | it is tested before being used as an index, size, loop bound or in arithmetic; copying or overwriting it is not a risky use, and a callee that checks it itself counts |
+| arguments | each checked argument is constant, or a condition *guards* the call: it comes first on every path to the call (dominance) and one of its branches cannot reach the call |
+
+Precision rules, each covered by tests:
+
+- **Callee summary.** If the callee checks the parameter itself (as `gdImageSetPixel` does with
+  `color`), callers need no check.
+- **Constants.** Literals, `sizeof` of types and arrays, and the project's numeric macros are
+  evaluated: `sizeof(header)` matches `18` when `header` is `unsigned char[18]`.
+- **scanf family.** The expected result is the number of conversions in the call's own format.
+- **Arithmetic shape.** A guard against overflow in `w * 4 * h` only applies to sizes that
+  multiply two or more variables, not to `n * sizeof(int)`.
+- **Data flow.** Only values that actually reach a use count: a use after the value was
+  overwritten doesn't, and variables derived from checked ones (`size = w * h`) are checked too.
+
+Output in `work/<owner>__<repo>/3-scan/`:
+
+| File | Content |
+|---|---|
+| `findings.json` | call sites that miss the check (`finding`) or check differently (`weak`), with the evidence and the CVEs the rule comes from |
+| `sites.json` | every call site checked, with its verdict and why |
+| `summary.tsv` | per pattern: call sites, ok, findings, weak, skipped |
+| `graph.json`, `cpg.bin` | the exported graph and Joern's code property graph |
 
 ## Responsible use
 
