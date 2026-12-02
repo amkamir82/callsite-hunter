@@ -53,3 +53,7 @@ class Workspace:
     @property
     def collect_dir(self):
         return self.dir / "1-collect"
+
+    @property
+    def select_dir(self):
+        return self.dir / "2-select"

@@ -9,6 +9,7 @@ from collections import Counter
 from . import __version__
 from .collect import collect, run_analyzer
 from .nvd import NVDSearch
+from .select import select
 from .workspace import DEFAULT_ROOT, Project, Workspace
 
 
@@ -31,7 +32,26 @@ def build_parser():
     p.add_argument("--refresh-nvd", action="store_true", help="search NVD again instead of using the cache")
     p.add_argument("--skip-analyzer", action="store_true",
                    help="only pick the fix commits; don't run CVE-Datasets-Analyzer")
+    p = commands.add_parser("select", help="2. keep call-site fixes and learn their incorrect-usage patterns")
+    p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     return parser
+
+
+def cmd_select(args):
+    workspace = Workspace(Project.parse(args.project), args.workdir)
+    if not (workspace.collect_dir / "analyzer" / "final").is_dir():
+        raise ValueError(f"no collected fixes in {workspace.collect_dir}; run `collect` first")
+    rows, patterns = select(workspace.collect_dir, workspace.select_dir)
+    call_site = [r for r in rows if r[1] == "call-site"]
+    print(f"\n{workspace.project}: {len(call_site)} of {len(rows)} fixes repair a call site, "
+          f"{len(patterns)} patterns")
+    for cve, _, types, callees, _ in call_site:
+        print(f"  {cve:16} type {types:5} {callees}")
+    reasons = Counter(r[4] for r in rows if r[1] != "call-site")
+    for reason, count in reasons.most_common():
+        print(f"  out of scope {count:3}  {reason}")
+    print(f"Details: {workspace.select_dir}")
+    return 0
 
 
 def cmd_collect(args):
@@ -61,7 +81,7 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
     try:
-        return {"collect": cmd_collect}[args.command](args)
+        return {"collect": cmd_collect, "select": cmd_select}[args.command](args)
     except ValueError as e:
         logging.error("%s", e)
         return 2

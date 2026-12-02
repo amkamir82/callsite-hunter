@@ -1,0 +1,88 @@
+import unittest
+
+from callsite_hunter.select import FunctionFix
+
+
+def fix(pre_body, post_body):
+    return FunctionFix(f"int f(void)\n{{\n{pre_body}\n}}\n", f"int f(void)\n{{\n{post_body}\n}}\n")
+
+
+class TypeOneTest(unittest.TestCase):
+    def test_return_compared_with_an_argument(self):
+        # CVE-2016-6132 (libgd), figure 2 of the SimCall paper
+        [p] = fix("gdGetBuf(buf, size, ctx);\nuse(buf);",
+                  "if (gdGetBuf(buf, size, ctx) != size) {\n gd_error(\"eof\");\n gdFree(buf);\n"
+                  " return -1;\n}\nuse(buf);").type_one()
+        self.assertEqual(p["callee"], "gdGetBuf")
+        self.assertEqual(p["check"]["operator"], "!=")
+        self.assertEqual(p["check"]["compared_to"], {"kind": "argument", "index": 1, "text": "size"})
+        self.assertEqual(p["check"]["on_failure"], {"exit": "return -1", "calls": ["gd_error", "gdFree"]})
+
+    def test_return_compared_with_a_constant(self):
+        [p] = fix('sscanf(h, "%x", &b);', 'if (sscanf(h, "%x", &b) != 1) return 0;').type_one()
+        self.assertEqual(p["check"]["compared_to"], {"kind": "constant", "text": "1"})
+
+    def test_result_variable_checked_later(self):
+        [p] = fix("int r;\nr = read_block(s, n);\nuse(s);",
+                  "int r;\nr = read_block(s, n);\nif (r < 0)\n goto fail;\nuse(s);").type_one()
+        check = p["check"]
+        self.assertEqual((p["callee"], check["variable"], check["operator"]), ("read_block", "r", "<"))
+        self.assertEqual(p["check"]["compared_to"]["kind"], "constant")
+        self.assertEqual(p["check"]["on_failure"]["exit"], "goto fail")
+
+    def test_negation(self):
+        [p] = fix("p = lookup(k);\nuse(p);", "p = lookup(k);\nif (!p) return -1;\nuse(p);").type_one()
+        self.assertEqual((p["check"]["operator"], p["check"]["compared_to"]), ("!", None))
+
+    def test_call_added_by_the_fix_is_out_of_scope(self):
+        self.assertEqual(fix("use(x);", "if (validate(x) != 0) return -1;\nuse(x);").type_one(), [])
+
+    def test_prototype_change_is_out_of_scope(self):
+        self.assertEqual(fix("read_it(buf);", "if (read_it(buf, len) < 0) return -1;").type_one(), [])
+
+    def test_already_checked_is_out_of_scope(self):
+        patterns = fix("if (overflow2(a, b)) err = 1;", "if (overflow2(a, b)) return NULL;").type_one()
+        self.assertEqual(patterns, [])
+
+
+class TypeTwoTest(unittest.TestCase):
+    def test_enclosing_guard(self):
+        # CVE-2011-3895 (FFmpeg), figure 3 of the SimCall paper
+        [p] = fix("ret = vorbis_residue_decode(vc, residue, ch, do_not_decode, ch_res_ptr, vlen, ch_left);",
+                  "if (ch) {\n ret = vorbis_residue_decode(vc, residue, ch, do_not_decode,"
+                  " ch_res_ptr, vlen, ch_left);\n}").type_two()
+        self.assertEqual(p["callee"], "vorbis_residue_decode")
+        self.assertEqual(p["guard"]["kind"], "enclosing")
+        self.assertEqual(p["critical_args"], [{"index": 2, "checked": ["ch"]}])
+
+    def test_early_exit_guard(self):
+        [p] = fix("gdColorMatch(im, color, px, t);",
+                  "if (color < 0 || (!gdImageTrueColor(im) && color >= gdImageColorsTotal(im))) {\n"
+                  " return NULL;\n}\ngdColorMatch(im, color, px, t);").type_two()
+        self.assertEqual(p["guard"]["kind"], "early-exit")
+        self.assertEqual(p["guard"]["on_failure"]["exit"], "return NULL")
+        # im is only used to ask a property (gdImageTrueColor), so it isn't a checked argument
+        self.assertEqual(p["critical_args"], [{"index": 1, "checked": ["color"]}])
+
+    def test_predicate_call_checks_its_arguments(self):
+        [p] = fix("buf = gdMalloc(gdImageSX(im) * 4);",
+                  "if (overflow2(gdImageSX(im), 4)) return;\nbuf = gdMalloc(gdImageSX(im) * 4);").type_two()
+        self.assertEqual(p["critical_args"], [{"index": 0, "checked": ["gdImageSX(im)"]}])
+
+    def test_only_newly_checked_terms_count(self):
+        # CVE-2016-9933: `border < 0` was already checked, the fix adds `color < 0`
+        patterns = fix("if (border < 0) return;\nset_pixel(im, x, border);\nset_pixel(im, x, color);",
+                       "if (border < 0 || color < 0) return;\nset_pixel(im, x, border);\n"
+                       "set_pixel(im, x, color);").type_two()
+        self.assertEqual([p["call"]["text"] for p in patterns], ["set_pixel(im, x, color)"])
+
+    def test_calls_before_the_guard_are_not_protected(self):
+        self.assertEqual(fix("use(n);\ncopy(dst, n);", "use(n);\nif (n > MAX) return -1;\ncopy(dst, n);")
+                         .type_two()[0]["callee"], "copy")
+
+    def test_guard_on_unrelated_values(self):
+        self.assertEqual(fix("copy(dst, n);", "if (flag) return -1;\ncopy(dst, n);").type_two(), [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -8,7 +8,7 @@ When a project fixes one such call, other calls to the same function, or to simi
 often have the same mistake. callsite-hunter learns the mistake from the fix and looks for it
 in the project's latest code. It is based on the SimCall approach.
 
-> **Status:** early development. Stage 1 (collect) works; the other stages are being built.
+> **Status:** early development. Stages 1 (collect) and 2 (select) work; the others are being built.
 
 ## Pipeline
 
@@ -22,7 +22,7 @@ in the project's latest code. It is based on the SimCall approach.
 | Stage | Command | Status |
 |---|---|---|
 | 1. Collect: find the project's CVEs and their fix commits | `callsite-hunter collect` | ✅ |
-| 2. Select: keep call-site fixes, learn the incorrect-usage pattern | | planned |
+| 2. Select: keep call-site fixes, learn the incorrect-usage pattern | `callsite-hunter select` | ✅ |
 | 3. Graph & scan: build a code property graph, find matching call sites | | planned |
 | 4. Triage: rank findings for review | | planned |
 | 5. Verify: fuzz findings to confirm them | | planned |
@@ -70,6 +70,31 @@ Output in `work/<owner>__<repo>/1-collect/`:
 | `skipped.tsv` | CVEs without a usable fix commit, and why |
 | `all_result.json` | the chosen fixes, in CVE-Datasets-Analyzer's input format |
 | `analyzer/final/<CVE>/` | the analyzer's output: code before and after the fix, the patch, `info.json` |
+
+## Stage 2: select
+
+```sh
+callsite-hunter select libgd/libgd
+```
+
+Compares each changed function before and after its fix (parsed with tree-sitter) and keeps
+the fixes that repair a call site:
+
+- **Type I:** the fix starts checking a call's return value, directly
+  (`if (gdGetBuf(buf, n, ctx) != n)`) or through a variable (`r = f(...); if (r < 0)`).
+- **Type II:** the fix adds a check on values a call takes as arguments, either around the call
+  (`if (ch) f(vc, ch);`) or as an early exit before it (`if (color < 0) return; ... f(im, color);`).
+
+The call must already exist before the fix, unchecked: fixes that add a new call or change a
+function's prototype are out of scope. Only values the fix newly checks count, so when
+`border < 0` becomes `border < 0 || color < 0`, only `color` is a checked argument.
+
+Output in `work/<owner>__<repo>/2-select/`:
+
+| File | Content |
+|---|---|
+| `patterns.json` | one pattern per callee and rule: type, the check (operator, what the return value is compared with, what happens on failure) or the guard and which arguments it checks, and the call sites it was learned from |
+| `fixes.tsv` | every fix: call-site or out of scope, and why |
 
 ## Responsible use
 
