@@ -56,6 +56,8 @@ callsite-hunter collect libgd/libgd --keyword libgd --keyword "GD Graphics Libra
    stands for the commits of its pull request.
 4. Runs [CVE-Datasets-Analyzer](https://github.com/amkamir82/CVE-Datasets-Analyzer) on the fixes
    to get each changed file and function before and after the fix, labeled with NVD data.
+   Files in test folders don't count toward its one-source-file rule, since many fixes add a
+   regression test.
 
 `--keyword` sets the NVD search words (default: the repository name). `--skip-analyzer` stops
 after step 3. NVD results are cached; `--refresh-nvd` searches again.

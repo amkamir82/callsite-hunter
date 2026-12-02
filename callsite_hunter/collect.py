@@ -157,12 +157,16 @@ def _write_outputs(candidates, project, out):
 
 def run_analyzer(workspace, max_functions):
     """Run CVE-Datasets-Analyzer on the chosen fix commits: download the code before and
-    after each fix, extract the changed functions and label them with NVD data."""
+    after each fix, extract the changed functions and label them with NVD data.
+
+    Test files don't count toward its one-source-file rule: many fixes add a regression test.
+    """
     from cve_analyzer.__main__ import main as analyzer_main
 
     out = workspace.collect_dir
     analyzer = out / "analyzer"
-    return analyzer_main([
+    ignore = [arg for d in sorted(TEST_DIRS) for arg in ("--ignore-files", f"**/{d}/**")]
+    return analyzer_main([*ignore,
         "all",
         "--dataset", str(out / "all_result.json"),
         "--accepted", str(analyzer / "accepted_cves.txt"),
