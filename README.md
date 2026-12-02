@@ -80,8 +80,11 @@ callsite-hunter select libgd/libgd
 Compares each changed function before and after its fix (parsed with tree-sitter) and keeps
 the fixes that repair a call site:
 
-- **Type I:** the fix starts checking a call's return value, directly
-  (`if (gdGetBuf(buf, n, ctx) != n)`) or through a variable (`r = f(...); if (r < 0)`).
+- **Type I:** the fix starts checking a value the call returns: its return value, directly
+  (`if (gdGetBuf(buf, n, ctx) != n)`) or through a variable (`r = f(...); if (r < 0)`), or a
+  value it writes through an argument (`gdGetInt(&idx.size, in); if (idx.size < 0)`). A pointer
+  passed straight through (`gdGetWord(ncx, in); if (*ncx <= 0)`) counts when it is one of the
+  caller's own pointer parameters.
 - **Type II:** the fix adds a check on values a call takes as arguments, either around the call
   (`if (ch) f(vc, ch);`) or as an early exit before it (`if (color < 0) return; ... f(im, color);`).
 

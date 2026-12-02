@@ -45,6 +45,34 @@ class TypeOneTest(unittest.TestCase):
         self.assertEqual(patterns, [])
 
 
+class OutputArgumentTest(unittest.TestCase):
+    def test_value_written_through_address(self):
+        # CVE-2016-3074 (libgd)
+        [p] = fix("if (gdGetInt(&idx.size, in) != 1) goto fail;\nuse(idx.size);",
+                  "if (gdGetInt(&idx.size, in) != 1) goto fail;\nif (idx.size < 0)\n goto fail;\n"
+                  "use(idx.size);").type_one()
+        self.assertEqual((p["callee"], p["check"]["value"]), ("gdGetInt", {"kind": "output", "index": 0}))
+        self.assertEqual((p["check"]["operator"], p["check"]["compared_to"]["text"]), ("<", "0"))
+
+    def test_output_parameter_passed_on(self):
+        # CVE-2016-10168 (libgd): ncx is the caller's own output parameter
+        fixed = FunctionFix(
+            "int h(int *ncx, void *in)\n{\n gdGetWord(ncx, in);\n use(*ncx);\n}\n",
+            "int h(int *ncx, void *in)\n{\n gdGetWord(ncx, in);\n if (*ncx <= 0) goto fail1;\n"
+            " use(*ncx);\n}\n")
+        [p] = fixed.type_one()
+        self.assertEqual((p["callee"], p["check"]["value"]["kind"]), ("gdGetWord", "output"))
+
+    def test_local_pointer_is_not_an_output(self):
+        patterns = fix("char *next = s;\nstep(next, &ch);\nuse(next);",
+                       "char *next = s;\nstep(next, &ch);\nif (*next) next++;\nuse(next);").type_one()
+        self.assertEqual(patterns, [])
+
+    def test_value_assigned_in_between(self):
+        self.assertEqual(fix("get(&n, in);\nn = 5;\nuse(n);",
+                             "get(&n, in);\nn = 5;\nif (n < 0) return;\nuse(n);").type_one(), [])
+
+
 class TypeTwoTest(unittest.TestCase):
     def test_enclosing_guard(self):
         # CVE-2011-3895 (FFmpeg), figure 3 of the SimCall paper

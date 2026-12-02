@@ -79,6 +79,33 @@ class FunctionFix:
             new = {_span(c) for c, _ in self.new_conditions}
             for cond, stmt, value in _later_checks(call, var, new):
                 found.append(self._type_one_pattern(call, value, cond, stmt, variable=var))
+        return found + self._output_checks()
+
+    def _output_checks(self):
+        """Calls whose output argument the fix starts to check: `get(&n, in); if (n < 0) fail;`.
+
+        The call is the last one before the check that writes the value through `&value`, and
+        nothing assigns the value in between.
+        """
+        found = []
+        top_calls = [c for c in cs.calls(self.post) if cs.is_top_call(c) and self.existed_before(c)]
+        out_params = cs.pointer_parameters(self.post)
+        for cond, stmt in self.new_conditions:
+            checked = cs.terms(cond) - self._old_terms(cond)
+            for term in sorted(checked):
+                writer = None
+                for call in top_calls:
+                    if call.end_byte > cond.start_byte:
+                        break
+                    index = _output_index(call, term, out_params)
+                    if index is not None:
+                        writer = (call, index)
+                if writer is None or _assigned_between(self.post, term, writer[0].end_byte, cond.start_byte):
+                    continue
+                value = next(n for n in cs.walk(cond)
+                             if n.type in cs.TERM_TYPES and cs.norm(cs.text(n)) == term)
+                found.append(self._type_one_pattern(writer[0], value, cond, stmt, variable=term,
+                                                    checked_value={"kind": "output", "index": writer[1]}))
         return found
 
     def type_two(self):
@@ -122,7 +149,7 @@ class FunctionFix:
                    key=lambda ts: len(ts & new_terms), default=set())
         return best if best & new_terms else set()
 
-    def _type_one_pattern(self, call, value, cond, stmt, variable=None):
+    def _type_one_pattern(self, call, value, cond, stmt, variable=None, checked_value=None):
         op, other = cs.comparison(value, cond)
         args = cs.arguments(call)
         if other is None:
@@ -139,7 +166,8 @@ class FunctionFix:
             "type": "I",
             "callee": cs.callee(call),
             "call": {"line": cs.line(call), "text": cs.text(call)},
-            "check": {"condition": cs.text(cond), "line": cs.line(cond), "variable": variable,
+            "check": {"value": checked_value or {"kind": "return"},
+                      "condition": cs.text(cond), "line": cs.line(cond), "variable": variable,
                       "operator": op, "compared_to": compared_to,
                       "on_failure": cs.summarize_branch(branch)},
         }
@@ -241,6 +269,27 @@ def _later_checks(call, var, only):
             return
 
 
+def _output_index(call, term, out_params):
+    """Index of the argument the call writes term through: `f(&term)`, or `f(p)` for term `*p`
+    when p is a pointer parameter of the caller (an output the caller passes on)."""
+    args = call.child_by_field_name("arguments")
+    for i, arg in enumerate(a for a in args.named_children if a.type != "comment"):
+        if arg.type == "pointer_expression" and cs.text(arg.child_by_field_name("operator")) == "&":
+            if term == cs.norm(cs.text(arg.child_by_field_name("argument"))):
+                return i
+        elif term.startswith("*") and term[1:].strip("()") == cs.norm(cs.text(arg)) in out_params:
+            return i
+    return None
+
+
+def _assigned_between(root, term, start, end):
+    for n in cs.walk(root):
+        if n.type == "assignment_expression" and start <= n.start_byte < end \
+                and cs.norm(cs.text(n.child_by_field_name("left"))) == term:
+            return True
+    return False
+
+
 def _span(node):
     return node.start_byte, node.end_byte
 
@@ -280,8 +329,8 @@ def _shape(pattern):
     if pattern["type"] == "I":
         check = pattern["check"]
         compared = check["compared_to"] or {}
-        return ("I", pattern["callee"], check["operator"], compared.get("kind"),
-                compared.get("index", cs.norm(compared.get("text", ""))))
+        return ("I", pattern["callee"], tuple(check["value"].values()), check["operator"],
+                compared.get("kind"), compared.get("index", cs.norm(compared.get("text", ""))))
     return ("II", pattern["callee"], cs.norm(pattern["guard"]["condition"]),
             tuple(a["index"] for a in pattern["critical_args"]))
 

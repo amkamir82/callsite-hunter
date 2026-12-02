@@ -191,3 +191,18 @@ def summarize_branch(node):
 
 def is_literal(node):
     return node.type in LITERALS or (node.type == "identifier" and text(node) in NULL_NAMES)
+
+
+def pointer_parameters(root):
+    """Names of the pointer parameters of the function(s) in root."""
+    names = set()
+    for node in walk(root):
+        if node.type != "parameter_declaration":
+            continue
+        declarator = node.child_by_field_name("declarator")
+        if declarator is not None and declarator.type == "pointer_declarator":
+            while declarator.type == "pointer_declarator":
+                declarator = declarator.child_by_field_name("declarator")
+            if declarator is not None and declarator.type == "identifier":
+                names.add(text(declarator))
+    return names
