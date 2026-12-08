@@ -8,7 +8,7 @@ When a project fixes one such call, other calls to the same function, or to simi
 often have the same mistake. callsite-hunter learns the mistake from the fix and looks for it
 in the project's latest code. It is based on the SimCall approach.
 
-> **Status:** early development. Stages 1–3 and 5 (collect, select, scan, verify) work; the others are being built.
+> **Status:** early development. Stages 1–5 work; stage 6 (report) is being built.
 
 ## Pipeline
 
@@ -24,7 +24,7 @@ in the project's latest code. It is based on the SimCall approach.
 | 1. Collect: find the project's CVEs and their fix commits | `callsite-hunter collect` | ✅ |
 | 2. Select: keep call-site fixes, learn the incorrect-usage pattern | `callsite-hunter select` | ✅ |
 | 3. Graph & scan: build a code property graph, find matching call sites | `callsite-hunter scan` | ✅ |
-| 4. Triage: rank findings for review | | planned |
+| 4. Triage: rank findings for review | `callsite-hunter triage` | ✅ |
 | 5. Verify: fuzz findings to confirm them | `callsite-hunter verify` | ✅ |
 | 6. Report: draft reports for maintainers | | planned |
 
@@ -154,6 +154,30 @@ Output in `work/<owner>__<repo>/3-scan/`:
 | `sites.json` | every call site checked, with its verdict and why |
 | `summary.tsv` | per pattern: call sites, ok, findings, weak, skipped |
 | `graph.json`, `cpg.bin` | the exported graph and Joern's code property graph |
+
+## Stage 4: triage
+
+```sh
+callsite-hunter triage libgd/libgd
+```
+
+Puts the scan's findings and the fuzzing results together and suggests what to do with each:
+`vulnerability` (report privately), `bug` (report as an issue), `ignore`, or `needs-verify`.
+It can run before stage 5 (everything is `needs-verify`) and again after it.
+
+For each item it gathers the evidence a reviewer needs:
+
+- the CVEs the rule was learned from, with their CVSS score, CWE and description;
+- whether untrusted input reaches the function (from a fuzz harness or a public function
+  that takes a buffer, along the call graph);
+- what fuzzing showed: reached, condition hit, sanitizer errors, and for how long it ran;
+- what happens next: whether the buffers a call fills are used afterwards, or where the value
+  of a failing expression goes;
+- the code around the line.
+
+Sanitizer errors fuzzing found outside any finding are triaged too. The review is written to
+`work/<owner>__<repo>/4-triage/review.md`; record your decisions in `triage.json` (`decision`,
+`notes`), which later runs keep.
 
 ## Stage 5: verify
 

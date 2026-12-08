@@ -63,5 +63,9 @@ class Workspace:
         return self.dir / "3-scan"
 
     @property
+    def triage_dir(self):
+        return self.dir / "4-triage"
+
+    @property
     def verify_dir(self):
         return self.dir / "5-verify"

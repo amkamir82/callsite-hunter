@@ -129,6 +129,7 @@ def verify(workspace, selected=None, seconds=600, jobs=4, focus=False):
 
     for target in fuzzed:
         judge(target, replays[target["harness"]], out)
+        target["fuzzed"] = {"seconds": seconds, "jobs": jobs, "focus": focus}
     other = other_errors(replays, {t["finding"] for t in fuzzed}, out)
     (out / "targets.json").write_text(json.dumps(targets, indent=1) + "\n")
     (out / "other-errors.json").write_text(json.dumps(other, indent=1) + "\n")

@@ -13,6 +13,7 @@ from .fuzz import FuzzError
 from .nvd import NVDSearch
 from .scan import scan
 from .select import select
+from .triage import triage
 from .verify import verify
 from .workspace import DEFAULT_ROOT, Project, Workspace
 
@@ -41,6 +42,8 @@ def build_parser():
     p = commands.add_parser("scan", help="3. find call sites in the latest code that break a pattern")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p.add_argument("--refresh", action="store_true", help="rebuild the graph even if it is up to date")
+    p = commands.add_parser("triage", help="4. rank findings and fuzzing results, suggest what to do")
+    p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p = commands.add_parser("verify", help="5. fuzz the findings' call sites to see if the problem happens")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p.add_argument("--finding", type=int, action="append", dest="findings",
@@ -67,6 +70,21 @@ VERDICT_TEXT = {
     "condition-hit": "the condition happens and the code goes on",
     "memory-error": "a sanitizer error follows",
 }
+
+
+def cmd_triage(args):
+    workspace = Workspace(Project.parse(args.project), args.workdir)
+    if not (workspace.scan_dir / "findings.json").exists():
+        raise ValueError(f"no findings in {workspace.scan_dir}; run `scan` first")
+    items = triage(workspace)
+    print(f"\n{workspace.project}: {len(items)} items")
+    for i, item in enumerate(items, 1):
+        decision = item["decision"] or item["suggested"]["decision"]
+        mark = "" if item["decision"] else " (suggested)"
+        print(f"  {i:<3} {decision + mark:26} {item['file']}:{item['line']:<5} {item['title'][:60]}")
+        print(f"      {item['suggested']['reason'][:110]}")
+    print(f"Review: {workspace.triage_dir / 'review.md'} (private; edit decisions in triage.json)")
+    return 0
 
 
 def cmd_verify(args):
@@ -149,7 +167,8 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
     try:
-        commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan, "verify": cmd_verify}
+        commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan, "triage": cmd_triage,
+                    "verify": cmd_verify}
         return commands[args.command](args)
     except (ValueError, JoernError, FuzzError) as e:
         logging.error("%s", e)

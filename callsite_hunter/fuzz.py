@@ -228,7 +228,11 @@ def read_replay(verify_dir, name):
             record["reach" if m.group(1) == "reach" else "hit"].add(int(m.group(2)))
         m = SANITIZER_RE.search(text)
         if m:
-            frames = [(fn, loc) for _, fn, loc in FRAME_RE.findall(text[m.start():])]
+            frames = []
+            for _, fn, loc in FRAME_RE.findall(text[m.start():]):
+                frames.append((fn, loc))
+                if fn == "LLVMFuzzerTestOneInput":  # below it is the fuzzer's driver
+                    break
             own = [f for f in frames if not f[0].startswith(("__", "LLVMFuzzer"))
                    and "compiler-rt" not in f[1] and "sanitizer" not in f[1]]
             if m.group(1):
