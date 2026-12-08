@@ -1,5 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 
+from callsite_hunter import csyntax
 from callsite_hunter.select import FunctionFix
 
 
@@ -111,6 +114,44 @@ class TypeTwoTest(unittest.TestCase):
 
     def test_guard_on_unrelated_values(self):
         self.assertEqual(fix("copy(dst, n);", "if (flag) return -1;\ncopy(dst, n);").type_two(), [])
+
+
+class ProjectExitTest(unittest.TestCase):
+    def tearDown(self):
+        csyntax.set_exits(())
+
+    def test_error_macro_is_a_guard(self):
+        # CVE-2018-1152 (libjpeg-turbo): the check fails through ERREXIT, which never returns
+        before = "buf = (*mem->alloc_sarray)(cinfo, POOL, (JDIMENSION)(width * comps), (JDIMENSION)1);"
+        after = ("if ((unsigned long long)width * (unsigned long long)comps > 0xFFFFFFFFULL)\n"
+                 " ERREXIT(cinfo, JERR_WIDTH_OVERFLOW);\n" + before)
+        self.assertEqual(fix(before, after).type_two(), [])
+        csyntax.set_exits(["ERREXIT"])
+        [p] = fix(before, after).type_two()
+        self.assertEqual(p["callee"], "(*mem->alloc_sarray)")
+        self.assertEqual(p["critical_args"][0]["index"], 2)
+        self.assertEqual(p["critical_args"][0]["checked"], ["comps", "width"])
+
+    def test_a_cast_to_a_typedef_is_not_a_call(self):
+        calls = csyntax.calls(csyntax.parse("x = f((SIZE)(a * b));"))
+        self.assertEqual([csyntax.callee(c) for c in calls], ["f"])
+
+    def test_macros_that_always_leave(self):
+        leaves = csyntax.always_leaves
+        self.assertTrue(leaves("((c)->err->code = (x), (*(c)->err->error_exit)((void *)(c)))"))
+        self.assertTrue(leaves("{ log_it(e); if (im) free_it(im); return NULL; }"))
+        self.assertFalse(leaves("do { if (r == EOF) return 0; } while (0)"))
+        self.assertFalse(leaves("x ? abort() : 0"))
+        self.assertFalse(leaves("cleanup(x)"))
+
+    def test_exit_names_of_a_project(self):
+        src = Path(tempfile.mkdtemp())
+        (src / "err.h").write_text(
+            "#define FAIL(c) \\\n  do { report(c); return -1; } while (0)\n"
+            "#define CHECK(r) if ((r) < 0) return 0\n"
+            "void die(const char *m) __attribute__((noreturn));\n"
+            "_Noreturn void bail(int code);\n")
+        self.assertEqual(csyntax.exit_names(src), ["FAIL", "bail", "die"])
 
 
 if __name__ == "__main__":

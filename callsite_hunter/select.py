@@ -203,8 +203,10 @@ def select_fix(cve_dir):
     return [], "no existing call depends on the new check"
 
 
-def select(collect_dir, out_dir):
-    """Run the select stage on every fix collected in stage 1."""
+def select(collect_dir, out_dir, exits=()):
+    """Run the select stage on every fix collected in stage 1. exits: the project's own calls
+    that never return (csyntax.exit_names), so `if (bad) ERREXIT(...)` counts as a guard."""
+    cs.set_exits(exits)
     final = collect_dir / "analyzer" / "final"
     out_dir.mkdir(parents=True, exist_ok=True)
     all_patterns, rows = [], []

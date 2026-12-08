@@ -143,6 +143,8 @@ def _reaches(m, start, target, avoid):
         if n == avoid or n in seen:
             continue
         seen.add(n)
+        if m.node(n).get("name") in m.exits:  # ERREXIT(...), exit(1): control ends here
+            continue
         stack.extend(m.succ.get(n, []))
     return False
 

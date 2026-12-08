@@ -160,11 +160,26 @@ def cmd_scan(args):
     return 0
 
 
+def project_exits(workspace):
+    """The project's calls that never return, from its latest source; saved for stage 3."""
+    import json
+
+    from . import csyntax
+    from .scan import prepare_source
+    workspace.scan_dir.mkdir(parents=True, exist_ok=True)
+    prepare_source(workspace)
+    exits = csyntax.exit_names(workspace.scan_dir / "src")
+    workspace.select_dir.mkdir(parents=True, exist_ok=True)
+    (workspace.select_dir / "exits.json").write_text(json.dumps(exits, indent=1) + "\n")
+    return exits
+
+
 def cmd_select(args):
     workspace = Workspace(Project.parse(args.project), args.workdir)
     if not (workspace.collect_dir / "analyzer" / "final").is_dir():
         raise ValueError(f"no collected fixes in {workspace.collect_dir}; run `collect` first")
-    rows, patterns = select(workspace.collect_dir, workspace.select_dir)
+    exits = project_exits(workspace)
+    rows, patterns = select(workspace.collect_dir, workspace.select_dir, exits)
     call_site = [r for r in rows if r[1] == "call-site"]
     print(f"\n{workspace.project}: {len(call_site)} of {len(rows)} fixes repair a call site, "
           f"{len(patterns)} patterns")

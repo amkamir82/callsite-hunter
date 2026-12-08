@@ -55,7 +55,78 @@ def enclosing_statement(node):
 
 
 def calls(root):
-    return [n for n in walk(root) if n.type == "call_expression"]
+    return [n for n in walk(root) if n.type == "call_expression" and not is_cast_call(n)]
+
+
+def is_cast_call(node):
+    """`(JDIMENSION)(x)` parses as a call of `(JDIMENSION)`, but a bare name in parentheses
+    is a cast to a typedef: calls through pointers look like `(*f)(x)`."""
+    function = node.child_by_field_name("function")
+    return (function is not None and function.type == "parenthesized_expression"
+            and function.named_child_count == 1 and function.named_children[0].type == "identifier")
+
+
+# Calls that never return. Projects add their own (see exit_names): error macros that return
+# or jump (ImageMagick's ThrowReaderException), or call a fatal handler (libjpeg's ERREXIT).
+DEFAULT_EXITS = frozenset({"exit", "abort", "_exit", "_Exit", "quick_exit", "longjmp", "siglongjmp",
+                           "__builtin_unreachable", "__builtin_trap", "err", "errx"})
+EXIT_CALLS = set(DEFAULT_EXITS)
+
+_MACRO_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+(\w+)\([^)]*\)((?:[^\n]*\\\n)*[^\n]*)", re.M)
+_LEAVES_RE = re.compile(r"\b(return|goto|longjmp|siglongjmp)\b"
+                        r"|\b\w*(exit|abort|fatal|panic)\w*\s*\)?\s*\(", re.I)
+_NORETURN_RE = re.compile(r"(?:_Noreturn|noreturn|NORETURN|__dead2|__dead|NO_RETURN|__LA_DEAD)"
+                          r"[^;{}\n]*?\b(\w+)\s*\([^;{}\n]*\)\s*;|\b(\w+)\s*\([^;{}\n]*\)[^;{}\n]*?"
+                          r"(?:__attribute__\s*\(\(\s*(?:__)?noreturn|_Noreturn|NORETURN|__dead2|__LA_DEAD)")
+SOURCE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"}
+
+
+def exit_names(src):
+    """Names in a project that never return: function-like macros whose body returns, jumps or
+    calls something called *exit/abort/fatal/panic, and functions declared noreturn."""
+    names = set()
+    for path in sorted(src.rglob("*")):
+        if path.suffix.lower() not in SOURCE_SUFFIXES or not path.is_file():
+            continue
+        code = path.read_text(errors="replace")
+        for name, body in _MACRO_RE.findall(code):
+            if _LEAVES_RE.search(body) and always_leaves(body.replace("\\\n", "\n")):
+                names.add(name)
+        for a, b in _NORETURN_RE.findall(code):
+            names.add(a or b)
+    return sorted(names - {"if", "while", "for", "switch", "return", "sizeof"})
+
+
+CONDITIONAL = {"if_statement", "conditional_expression", "while_statement", "for_statement",
+               "switch_statement", "case_statement", "binary_expression"}
+
+
+def always_leaves(body):
+    """Does a macro body leave on every path? `return x;` and `(handler)(...)` do;
+    `if (r < 0) return 0;` doesn't. A `do { ... } while (0)` wrapper is looked through, and
+    `a && exit()` (binary_expression) counts as conditional."""
+    root = parse("void f(void)\n{\n" + body + ";\n}\n")
+    for node in walk(root):
+        leaves = node.type in ("return_statement", "goto_statement") or (
+            node.type == "call_expression" and _LEAVES_RE.search(callee(node) + "(")
+            and not is_cast_call(node))
+        if not leaves:
+            continue
+        parent, conditional = node.parent, False
+        while parent is not None and parent.type != "function_definition":
+            if parent.type in CONDITIONAL and not (parent.type == "binary_expression" and
+                                                   text(parent.child_by_field_name("operator")) == ","):
+                conditional = True
+                break
+            parent = parent.parent
+        if not conditional:
+            return True
+    return False
+
+
+def set_exits(names):
+    EXIT_CALLS.clear()
+    EXIT_CALLS.update(DEFAULT_EXITS, names)
 
 
 def callee(call):
@@ -171,7 +242,7 @@ def has_exit(node):
             return True
         if n.type in ("break_statement", "continue_statement") and not in_loop:
             return True
-        if n.type == "call_expression" and callee(n) in ("exit", "abort", "_exit"):
+        if n.type == "call_expression" and callee(n) in EXIT_CALLS:
             return True
         return any(visit(c, in_loop or n.type in LOOPS_AND_SWITCH) for c in n.named_children)
     return visit(node, False)

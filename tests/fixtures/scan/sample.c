@@ -55,4 +55,7 @@ void *alloc_unguarded(int w, int h) { return gdMalloc(w * 4 * h); }
 void *alloc_one_factor(int n) { return gdMalloc(n * sizeof(int)); }
 void *alloc_constant(void) { return gdMalloc(sizeof(long) * 5 * gdMaxColors); }
 void *alloc_derived(int w, int h) { int size; if (w > 1000 || h > 1000) return 0; size = w * h; return gdMalloc(size * 4 * h); }
+void fatal_error(const char *msg) __attribute__((noreturn));
+#define BAIL(msg) fatal_error(msg)
+void *alloc_bail(int w, int h) { if (w > 1000 || h > 1000) BAIL("too big"); return gdMalloc(w * 4 * h); }
 void *alloc_if_before(int w, int h) { if (w > 1000) use(w); return gdMalloc(w * 4 * h); }

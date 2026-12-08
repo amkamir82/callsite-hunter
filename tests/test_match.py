@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from callsite_hunter import graph, match
+from callsite_hunter import csyntax, graph, match
 from callsite_hunter.backends import joern
 
 FIXTURE = Path(__file__).parent / "fixtures" / "scan"
@@ -44,8 +44,10 @@ class MatchTest(unittest.TestCase):
                      cls.tmp / "graph.json", cls.tmp / "joern.log")
         cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.json")}
         constants = joern.constant_macros(src)
+        exits = set(csyntax.exit_names(src)) | csyntax.DEFAULT_EXITS
         for m in cls.methods.values():
             m.constants = constants
+            m.exits = exits
 
     @classmethod
     def tearDownClass(cls):
@@ -94,6 +96,7 @@ class MatchTest(unittest.TestCase):
         self.assertVerdict("alloc_one_factor", ALLOC, "skip", "other-shape")
         self.assertVerdict("alloc_constant", ALLOC, "skip", "constant")
         self.assertVerdict("alloc_derived", ALLOC, "ok", "guarded")    # size = w * h, w checked
+        self.assertVerdict("alloc_bail", ALLOC, "ok", "guarded")       # BAIL() never returns
         # An `if` before the call that doesn't stop it is not a guard.
         self.assertVerdict("alloc_if_before", ALLOC, "finding", "missing-guard")
 

@@ -57,6 +57,7 @@ class Method:
             self.ddg_in.setdefault(b, []).append((a, var))
         self.condition_of = {cond: ctrl for ctrl, cond in data.get("conditions", [])}
         self.constants = {}  # the project's constant macros and their values, set by the scan
+        self.exits = set()  # names of calls that never return (exit, ERREXIT, ...), set by the scan
         self._dom = None
 
     # ---- syntax ----

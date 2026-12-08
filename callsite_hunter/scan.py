@@ -14,7 +14,7 @@ import shutil
 import subprocess
 from collections import Counter
 
-from . import git, graph, match
+from . import csyntax, git, graph, match
 from .backends import joern
 
 log = logging.getLogger(__name__)
@@ -67,9 +67,13 @@ def scan(workspace, refresh=False):
     methods = build_graph(workspace, commit, {p["callee"] for p in patterns}, refresh)
 
     constants = joern.constant_macros(workspace.scan_dir / "src")
+    exits_path = workspace.select_dir / "exits.json"
+    exits = set(json.loads(exits_path.read_text())) if exits_path.exists() else set()
+    exits |= csyntax.DEFAULT_EXITS
     other = load_definitions(workspace, commit, _called_functions(methods, patterns))
     for m in methods + other:
         m.constants = constants
+        m.exits = exits
     definitions = {}
     for m in methods + other:  # a function may be defined twice (#ifdef variants): keep the biggest
         if m.name not in definitions or len(m.nodes) > len(definitions[m.name].nodes):
