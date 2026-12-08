@@ -121,6 +121,7 @@ class FunctionFix:
             if stmt.type != "if_statement":
                 continue
             checked = cs.terms(cond) - self._old_terms(cond)
+            checked = {t for t in checked if not cs.only_null_checked(cond, t)}
             if not checked:
                 continue
             body = stmt.child_by_field_name("consequence")

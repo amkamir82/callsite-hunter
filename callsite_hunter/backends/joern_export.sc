@@ -81,7 +81,18 @@ def exportCallGraph(outFile: String) = {
   val callers = if (mode == "definitions") List() else
     (cpg.call.nameExact(names*).method.l ++
      cpg.call.nameExact("<operator>.pointerCall").filter(c => wanted.contains(callName(c))).method.l)
-  val definitions = cpg.method.nameExact(names*).isExternal(false).l
+  // The callees' definitions, and the functions they hand a parameter on to (up to 3 calls
+  // deep), so a callee summary can see a check made further down: consume(a, n) -> filter_consume.
+  def handsOn(m: Method): List[Method] = {
+    val params = m.parameter.name.toSet
+    m.call.filter(c => c.argument.isIdentifier.name.l.exists(params.contains)).callee.isExternal(false).l
+  }
+  var definitions = cpg.method.nameExact(names*).isExternal(false).l
+  var frontier = definitions
+  for (_ <- 1 to 3) {
+    frontier = frontier.flatMap(handsOn).distinctBy(_.id).filterNot(m => definitions.exists(_.id == m.id))
+    definitions = definitions ++ frontier
+  }
   val methods = (callers ++ definitions).distinctBy(_.id).sortBy(m => (m.filename, m.lineNumber.getOrElse(0)))
   val out = new PrintWriter(outFile, "UTF-8")
   out.print("{\"methods\":[")

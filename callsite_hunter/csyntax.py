@@ -241,6 +241,27 @@ def terms(condition):
     return found
 
 
+def only_null_checked(condition, term):
+    """Is the term only compared with NULL in the condition (`p == NULL`, `NULL != p`)? Such a
+    check is about the call that produced p (type I), not about the calls p is passed to."""
+    found = False
+    for n in walk(condition):
+        if norm(text(n)) != term or n.type not in TERM_TYPES:
+            continue
+        parent = n.parent
+        while parent is not None and parent.type == "parenthesized_expression":
+            parent = parent.parent
+        if parent is None or parent.type != "binary_expression" or \
+                text(parent.child_by_field_name("operator")) not in ("==", "!="):
+            return False
+        other = parent.child_by_field_name("right" if parent.child_by_field_name("left") == n or
+                                           n in walk(parent.child_by_field_name("left")) else "left")
+        if norm(text(other)) not in NULL_NAMES | {"(void*)0", "((void*)0)"}:  # `n == 0` is a value check
+            return False
+        found = True
+    return found
+
+
 def mentions(code, term):
     """Does the (normalized) code use the term as a whole expression or variable?"""
     return re.search(r"(?<![\w.>])" + re.escape(term) + r"(?![\w(\[])", code) is not None \

@@ -94,6 +94,7 @@ def scan(workspace, refresh=False):
                     "learned_from": _learned_from(pattern, m),
                     **verdict,
                 })
+        _deviance(sites, pattern, counts)
         summary.append((pattern["id"], pattern["type"], pattern["callee"], counts))
 
     findings = _merge_sites([s for s in sites if s["verdict"] in ("finding", "weak")])
@@ -106,6 +107,26 @@ def scan(workspace, refresh=False):
                                         c["weak"], c["skip"]))) + "\n"
                   for pid, t, callee, c in summary))
     return commit, summary, findings
+
+
+MIN_DEVIANTS = 5
+
+
+def _deviance(sites, pattern, counts):
+    """Bugs are deviant behaviour (Engler et al., SOSP 2001): a rule the fix teaches is a rule
+    for this callee only if most of its call sites follow it. When most break it, the fix was
+    about something specific to its own site, and the other "findings" are not deviations."""
+    deviants = counts["finding"] + counts["weak"]
+    if deviants < MIN_DEVIANTS or counts["ok"] >= deviants:
+        return
+    for site in sites:
+        if site["pattern"] == pattern["id"] and site["verdict"] in ("finding", "weak"):
+            site["original"] = {"verdict": site["verdict"], "status": site["status"]}
+            site.update(verdict="skip", status="not-a-rule",
+                        detail=f"only {counts['ok']} of {counts['ok'] + deviants} call sites follow this "
+                               f"rule, so missing it is not a deviation here ({site.get('detail', '')})")
+    counts["skip"] += deviants
+    counts["finding"] = counts["weak"] = 0
 
 
 def _merge_sites(sites):

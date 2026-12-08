@@ -445,18 +445,20 @@ def _passed_to_checking_callee(m, use, lookup):
     index = m.node(child).get("arg_index", 0) - 1
     if callee is None or index < 0:
         return None
-    found = callee_checks(callee, index)
-    return f"{name} checks it (`{found['condition']}`, {callee.file}:{found['line']})" if found else None
+    found = callee_checks(callee, index, lookup)
+    return f"{name} checks it (`{found['condition']}`, {found['file']}:{found['line']})" if found else None
 
 
 # ---------------------------------------------------------------- type II
 
 
-def callee_checks(callee, index):
+def callee_checks(callee, index, lookup=None, depth=3):
     """Callee summary: does the callee check its parameter at index itself, before using it?
 
     Returns the condition that does, or None. When it does, callers need no check of their own
-    (e.g. gdImageSetPixel handles any color value itself).
+    (e.g. gdImageSetPixel handles any color value itself). A callee that only hands the
+    parameter on (`consume(a, n) { return filter_consume(a->f, n); }`) is followed, with
+    lookup, up to depth calls down.
     """
     params = [p for p in callee.parameters if p.get("index") == index + 1]
     if not params:
@@ -465,13 +467,27 @@ def callee_checks(callee, index):
     uses = [n for n, node in callee.nodes.items()
             if node["label"] == "IDENTIFIER" and node.get("name") == name
             and callee.enclosing_condition(n) is None and (n in callee.succ or n in callee.pred)]
-    if not uses:
-        return None
     for point, root in all_branch_points(callee):
-        if name in {callee.node(d).get("name") for d in callee.descendants(point)} \
+        if uses and name in {callee.node(d).get("name") for d in callee.descendants(point)} \
                 and all(guards(callee, point, u) for u in uses):
-            return {"condition": callee.code(root), "line": callee.node(root).get("line")}
-    return None
+            return {"condition": callee.code(root), "line": callee.node(root).get("line"),
+                    "function": callee.name, "file": callee.file}
+    if lookup is None or depth <= 1:
+        return None
+    # handed on unchanged as an argument to every use: the next function's check counts
+    passed = []
+    for u in uses:
+        parent = callee.parent.get(u)
+        if parent is None or callee.node(parent)["label"] != "CALL" or callee.is_operator(parent):
+            return None
+        passed.append((callee.node(parent).get("name"), callee.arguments(parent).index(u)
+                       if u in callee.arguments(parent) else None))
+    for next_name, next_index in set(passed):
+        inner = lookup(next_name) if next_index is not None else None
+        found = inner and callee_checks(inner, next_index, lookup, depth - 1)
+        if not found:
+            return None
+    return found if passed else None
 
 
 def arg_shape(m, arg):
@@ -553,12 +569,14 @@ def check(m, call, pattern, callee=None, lookup=None):
     lookup(name) gives the graph of other functions the project defines, if exported."""
     if pattern["type"] == "II":
         if callee is not None:
-            checked_inside = {c["index"]: callee_checks(callee, c["index"]) for c in pattern["critical_args"]}
+            checked_inside = {c["index"]: callee_checks(callee, c["index"], lookup)
+                              for c in pattern["critical_args"]}
             if all(checked_inside.values()):
                 first = next(iter(checked_inside.values()))
+                where = "itself" if first["function"] == callee.name else f"in {first['function']}"
                 return Verdict("skip", "callee-checks",
-                               detail=f"{callee.name} checks it itself: `{first['condition']}` "
-                                      f"({callee.file}:{first['line']})")
+                               detail=f"{callee.name} checks it {where}: `{first['condition']}` "
+                                      f"({first['file']}:{first['line']})")
         return check_arguments(m, call, pattern)
     if pattern["check"]["value"]["kind"] == "output":
         return check_output(m, call, pattern, lookup)

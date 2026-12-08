@@ -112,6 +112,18 @@ class TypeTwoTest(unittest.TestCase):
         self.assertEqual(fix("use(n);\ncopy(dst, n);", "use(n);\nif (n > MAX) return -1;\ncopy(dst, n);")
                          .type_two()[0]["callee"], "copy")
 
+    def test_null_check_is_not_an_argument_rule(self):
+        # CVE-2016-8689 (libarchive): `p != NULL` is about p itself, not about memset's argument
+        self.assertEqual(fix("memset(h->bools, 1, n);",
+                             "if (h->bools != NULL) return -1;\nmemset(h->bools, 1, n);").type_two(), [])
+
+    def test_zero_check_is_a_value_rule(self):
+        # CVE-2016-4302 (libarchive): a zero dictionary size must not reach Ppmd7_Alloc
+        [p] = fix("Ppmd7_Alloc(&rar->ctx, rar->dict_size);",
+                  "if (rar->dict_size == 0) return (ARCHIVE_FATAL);\nPpmd7_Alloc(&rar->ctx, rar->dict_size);"
+                  ).type_two()
+        self.assertEqual((p["callee"], p["critical_args"][0]["checked"]), ("Ppmd7_Alloc", ["rar->dict_size"]))
+
     def test_guard_on_unrelated_values(self):
         self.assertEqual(fix("copy(dst, n);", "if (flag) return -1;\ncopy(dst, n);").type_two(), [])
 
