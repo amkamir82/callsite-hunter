@@ -26,9 +26,22 @@ def joern_home():
     raise JoernError("Joern not found: install it (see README) or set JOERN_HOME")
 
 
+def java_heap():
+    """Joern's heap: $JOERN_MEMORY (e.g. 12g), else 60% of the machine's memory. Big projects
+    (ImageMagick, FFmpeg) need several GB; the JVM's default is a quarter of the memory."""
+    if os.environ.get("JOERN_MEMORY"):
+        return os.environ["JOERN_MEMORY"]
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        return f"{max(2, int(total * 0.6 / 2**30))}g"
+    except (ValueError, OSError):
+        return "4g"
+
+
 def _run(args, cwd, log_path):
+    env = {**os.environ, "JAVA_OPTS": f"{os.environ.get('JAVA_OPTS', '')} -Xmx{java_heap()}".strip()}
     with open(log_path, "a") as log:
-        result = subprocess.run(args, cwd=cwd, stdout=log, stderr=subprocess.STDOUT)
+        result = subprocess.run(args, cwd=cwd, stdout=log, stderr=subprocess.STDOUT, env=env)
     if result.returncode != 0:
         raise JoernError(f"{Path(args[0]).name} failed (exit {result.returncode}); see {log_path}")
 

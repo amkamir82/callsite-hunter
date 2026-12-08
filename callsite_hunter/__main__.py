@@ -42,6 +42,7 @@ def build_parser():
     p = commands.add_parser("scan", help="3. find call sites in the latest code that break a pattern")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p.add_argument("--refresh", action="store_true", help="rebuild the graph even if it is up to date")
+    commands.add_parser("status", help="show how far each project in the work folder has got")
     p = commands.add_parser("triage", help="4. rank findings and fuzzing results, suggest what to do")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p = commands.add_parser("verify", help="5. fuzz the findings' call sites to see if the problem happens")
@@ -70,6 +71,42 @@ VERDICT_TEXT = {
     "condition-hit": "the condition happens and the code goes on",
     "memory-error": "a sanitizer error follows",
 }
+
+
+def cmd_status(args):
+    """One line per project: CVEs, fixes, patterns, call sites, findings, fuzzing and decisions."""
+    import json
+    from pathlib import Path
+
+    def load(path, default=None):
+        return json.loads(path.read_text()) if path.exists() else default
+
+    root = Path(args.workdir)
+    rows = []
+    for folder in sorted(p for p in root.glob("*__*") if p.is_dir()):
+        w = Workspace(Project(*folder.name.split("__", 1)), root)
+        candidates = load(w.collect_dir / "candidates.json", [])
+        final = w.collect_dir / "analyzer" / "final"
+        fixes = sum(1 for p in final.iterdir() if p.is_dir()) if final.is_dir() else 0
+        patterns = load(w.select_dir / "patterns.json")
+        sites = load(w.scan_dir / "sites.json")
+        findings = load(w.scan_dir / "findings.json")
+        targets = load(w.verify_dir / "targets.json")
+        items = load(w.triage_dir / "triage.json")
+        fuzzed = sum(1 for t in targets or [] if "verdict" in t)
+        decided = Counter((i["decision"] or i["suggested"]["decision"]) for i in items or [])
+        rows.append((w.project.name, len(candidates), sum(1 for c in candidates if c.get("chosen")), fixes,
+                     _n(patterns), _n(sites), _n(findings), fuzzed if targets is not None else "-",
+                     " ".join(f"{k}:{v}" for k, v in sorted(decided.items())) or "-"))
+    header = ("project", "CVEs", "fixes", "analyzed", "patterns", "sites", "findings", "fuzzed", "triage")
+    widths = [max(len(str(r[i])) for r in [header, *rows]) for i in range(len(header))]
+    for r in [header, *rows]:
+        print("  ".join(str(v).ljust(w) for v, w in zip(r, widths, strict=True)))
+    return 0
+
+
+def _n(value):
+    return "-" if value is None else len(value)
 
 
 def cmd_triage(args):
@@ -167,8 +204,8 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
     try:
-        commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan, "triage": cmd_triage,
-                    "verify": cmd_verify}
+        commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan, "status": cmd_status,
+                    "triage": cmd_triage, "verify": cmd_verify}
         return commands[args.command](args)
     except (ValueError, JoernError, FuzzError) as e:
         logging.error("%s", e)
