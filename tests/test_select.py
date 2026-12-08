@@ -128,9 +128,17 @@ class ProjectExitTest(unittest.TestCase):
         self.assertEqual(fix(before, after).type_two(), [])
         csyntax.set_exits(["ERREXIT"])
         [p] = fix(before, after).type_two()
-        self.assertEqual(p["callee"], "(*mem->alloc_sarray)")
+        self.assertEqual(p["callee"], "alloc_sarray")  # a call through a pointer: the member
         self.assertEqual(p["critical_args"][0]["index"], 2)
         self.assertEqual(p["critical_args"][0]["checked"], ["comps", "width"])
+
+    def test_callee_names(self):
+        def name(code):
+            return csyntax.callee_name(csyntax.calls(csyntax.parse(code))[0])
+
+        self.assertEqual(name("f(x);"), "f")
+        self.assertEqual(name("(*c->mem->alloc)(x);"), "alloc")
+        self.assertEqual(name("c->io.read(x);"), "read")
 
     def test_a_cast_to_a_typedef_is_not_a_call(self):
         calls = csyntax.calls(csyntax.parse("x = f((SIZE)(a * b));"))

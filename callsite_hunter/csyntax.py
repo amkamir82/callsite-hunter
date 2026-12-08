@@ -133,6 +133,18 @@ def callee(call):
     return norm(text(call.child_by_field_name("function")))
 
 
+def callee_name(call):
+    """The name a call site is matched by: the function, or for a call through a pointer the
+    member it is stored in: `(*cinfo->mem->alloc_sarray)(...)` -> alloc_sarray."""
+    node = call.child_by_field_name("function")
+    while node is not None and node.type in ("parenthesized_expression", "pointer_expression"):
+        inner = node.named_children[0] if node.named_children else None
+        node = node.child_by_field_name("argument") or inner
+    if node is not None and node.type == "field_expression":
+        return text(node.child_by_field_name("field"))
+    return callee(call)
+
+
 def arguments(call):
     args = call.child_by_field_name("arguments")
     return [norm(text(a)) for a in args.named_children if a.type != "comment"] if args else []

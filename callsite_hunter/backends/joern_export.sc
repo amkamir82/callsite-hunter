@@ -20,9 +20,19 @@ def esc(s: String): String = {
   b.append("\"").toString
 }
 
+// A call through a pointer, `(*cinfo->mem->alloc_sarray)(...)`, is named after the member it is
+// stored in (alloc_sarray), as stage 2 names it; Joern calls them all <operator>.pointerCall.
+val Member = """(?s).*?(\w+)\W*$""".r
+def pointerName(c: Call): Option[String] = c.receiver.code.headOption.collect { case Member(n) => n }
+def callName(c: Call): String =
+  if (c.name == "<operator>.pointerCall") pointerName(c).getOrElse(c.name) else c.name
+
 def nodeJson(n: StoredNode): String = {
   val p = n.propertiesMap
-  def str(key: String): Option[String] = Option(p.get(key)).map(_.toString)
+  def str(key: String): Option[String] = n match {
+    case c: Call if key == "NAME" => Some(callName(c))
+    case _ => Option(p.get(key)).map(_.toString)
+  }
   def int(key: String): Option[Int] = Option(p.get(key)).collect { case i: Integer => i.intValue }
   val code = str("CODE").getOrElse("")
   val shortCode = if (code.length > 400) code.take(400) + "..." else code
@@ -47,7 +57,7 @@ def exportCallGraph(outFile: String) = {
   out.print("{\"functions\":[")
   methods.zipWithIndex.foreach { case (m, i) =>
     if (i > 0) out.print(",")
-    val callees = m.call.filterNot(_.name.startsWith("<operator")).name.dedup.l.sorted
+    val callees = m.call.map(callName).filterNot(_.startsWith("<operator")).dedup.l.sorted
     out.print(s"{\"name\":${esc(m.name)},\"file\":${esc(m.filename)},\"line\":${m.lineNumber.getOrElse(0)},")
     out.print(s"\"line_end\":${m.lineNumberEnd.getOrElse(0)},\"signature\":${esc(m.signature)},")
     out.print(callees.map(esc).mkString("\"calls\":[", ",", "]"))
@@ -67,7 +77,10 @@ def exportCallGraph(outFile: String) = {
   run.ossdataflow
   val names = callees.split(",").map(_.trim).filter(_.nonEmpty).toSeq
   // Functions that call a callee, and the callees' own definitions (for callee summaries).
-  val callers = if (mode == "definitions") List() else cpg.call.nameExact(names*).method.l
+  val wanted = names.toSet
+  val callers = if (mode == "definitions") List() else
+    (cpg.call.nameExact(names*).method.l ++
+     cpg.call.nameExact("<operator>.pointerCall").filter(c => wanted.contains(callName(c))).method.l)
   val definitions = cpg.method.nameExact(names*).isExternal(false).l
   val methods = (callers ++ definitions).distinctBy(_.id).sortBy(m => (m.filename, m.lineNumber.getOrElse(0)))
   val out = new PrintWriter(outFile, "UTF-8")

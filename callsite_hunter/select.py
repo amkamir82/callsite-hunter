@@ -137,7 +137,7 @@ class FunctionFix:
                 if critical:
                     found.append({
                         "type": "II",
-                        "callee": cs.callee(call),
+                        "callee": cs.callee_name(call),
                         "call": {"line": cs.line(call), "text": cs.text(call)},
                         "guard": {"kind": kind, "condition": cs.text(cond),
                                   "line": cs.line(cond), "on_failure": failure},
@@ -170,7 +170,7 @@ class FunctionFix:
         branch = stmt.child_by_field_name("consequence") if stmt.type == "if_statement" else None
         return {
             "type": "I",
-            "callee": cs.callee(call),
+            "callee": cs.callee_name(call),
             "call": {"line": cs.line(call), "text": cs.text(call)},
             "check": {"value": checked_value or {"kind": "return"},
                       "condition": cs.text(cond), "line": cs.line(cond), "variable": variable,
