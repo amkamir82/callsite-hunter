@@ -8,7 +8,7 @@ When a project fixes one such call, other calls to the same function, or to simi
 often have the same mistake. callsite-hunter learns the mistake from the fix and looks for it
 in the project's latest code. It is based on the SimCall approach.
 
-> **Status:** early development. Stages 1–3 (collect, select, scan) work; the others are being built.
+> **Status:** early development. Stages 1–3 and 5 (collect, select, scan, verify) work; the others are being built.
 
 ## Pipeline
 
@@ -25,7 +25,7 @@ in the project's latest code. It is based on the SimCall approach.
 | 2. Select: keep call-site fixes, learn the incorrect-usage pattern | `callsite-hunter select` | ✅ |
 | 3. Graph & scan: build a code property graph, find matching call sites | `callsite-hunter scan` | ✅ |
 | 4. Triage: rank findings for review | | planned |
-| 5. Verify: fuzz findings to confirm them | | planned |
+| 5. Verify: fuzz findings to confirm them | `callsite-hunter verify` | ✅ |
 | 6. Report: draft reports for maintainers | | planned |
 
 Each stage writes its results to `work/<owner>__<repo>/<stage>/`, so a stage can be rerun or
@@ -41,6 +41,9 @@ mkdir -p ~/.local/share/joern && cd ~/.local/share/joern
 curl -LO https://github.com/joernio/joern/releases/latest/download/joern-cli-linux-x86_64.zip
 unzip joern-cli-linux-x86_64.zip
 ```
+
+Stage 5 needs Docker; it builds an [AFL++](https://aflplus.plus) image once (about 3 GB).
+Your user must be in the `docker` group (`sudo usermod -aG docker $USER`, then log in again).
 
 ```sh
 pip install -e .
@@ -151,6 +154,48 @@ Output in `work/<owner>__<repo>/3-scan/`:
 | `sites.json` | every call site checked, with its verdict and why |
 | `summary.tsv` | per pattern: call sites, ok, findings, weak, skipped |
 | `graph.json`, `cpg.bin` | the exported graph and Joern's code property graph |
+
+## Stage 5: verify
+
+```sh
+callsite-hunter verify libgd/libgd --time 10m --jobs 4
+callsite-hunter verify libgd/libgd --finding 1 --focus     # one finding, coverage near it only
+```
+
+Fuzzes each finding's call site with [AFL++](https://aflplus.plus), AddressSanitizer and
+UndefinedBehaviorSanitizer, in a Docker container with no network access.
+
+1. **Harness.** A harness turns the fuzzer's bytes into a call into the library. In order of
+   preference: the project's own harness (a file with `LLVMFuzzerTestOneInput`) if the call
+   graph shows it reaches the finding's function; a generated one for a public function that
+   takes a buffer and its size (`gdImageCreateFromBmpPtr(int size, void *data)`); otherwise a
+   skeleton in `harnesses/todo_<function>.c` that lists where to start. Save the finished
+   harness as `harnesses/<function>.c` and it is used from then on.
+2. **Probe.** In a copy of the source, the call site gets a probe that records that the call
+   ran and whether the condition the CVE fix guards against happened, leaving out what the
+   site already checks. `if (read_block(buf, 16, f) < 0)` gets the probe "returned 0 to 15
+   bytes": a short read the code lets through. Size arithmetic such as `w * h * 8` is checked
+   for overflow. The probe is an ordinary branch, so the fuzzer keeps inputs that reach it;
+   behaviour and line numbers are unchanged.
+3. **Build and fuzz.** The library is built twice (sanitizers, and AFL++ CmpLog for magic
+   numbers and checksums) with `recipe.sh`, which is written for CMake, autotools or make
+   projects and can be edited. Seeds come from the harness's corpus or the project's files
+   of the right type. `--focus` measures coverage only in the functions on the way to the
+   findings (AFL++ allowlist).
+4. **Replay.** Every input the fuzzer kept runs once more, printing probe and sanitizer messages.
+
+| Verdict | Meaning |
+|---|---|
+| `no-harness` | nothing reaches the function yet; write the harness |
+| `not-reached` | the call never ran: better seeds, more time or a closer harness |
+| `reached` | the call ran, the condition never happened: probably safe |
+| `condition-hit` | the condition happens and the code goes on with that value |
+| `memory-error` | a sanitizer error follows the condition |
+
+Sanitizer errors that no finding explains are listed too: bugs found on the way.
+Output in `work/<owner>__<repo>/5-verify/`: `targets.json` (verdicts, call chains, probe
+conditions), `other-errors.json`, `evidence/` (inputs that show each result), `harnesses/`,
+`recipe.sh` and `verify.log`.
 
 ## Responsible use
 

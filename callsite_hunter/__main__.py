@@ -9,9 +9,11 @@ from collections import Counter
 from . import __version__
 from .backends.joern import JoernError
 from .collect import collect, run_analyzer
+from .fuzz import FuzzError
 from .nvd import NVDSearch
 from .scan import scan
 from .select import select
+from .verify import verify
 from .workspace import DEFAULT_ROOT, Project, Workspace
 
 
@@ -39,7 +41,54 @@ def build_parser():
     p = commands.add_parser("scan", help="3. find call sites in the latest code that break a pattern")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p.add_argument("--refresh", action="store_true", help="rebuild the graph even if it is up to date")
+    p = commands.add_parser("verify", help="5. fuzz the findings' call sites to see if the problem happens")
+    p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
+    p.add_argument("--finding", type=int, action="append", dest="findings",
+                   help="number of a finding in findings.json (from 1); repeat for more (default: all)")
+    p.add_argument("--time", default="10m", help="fuzzing time per harness, e.g. 90s, 10m, 2h (default: 10m)")
+    p.add_argument("--jobs", type=int, default=4, help="parallel fuzzer instances per harness (default: 4)")
+    p.add_argument("--focus", action="store_true",
+                   help="measure coverage only in functions on the way to the findings (AFL++ allowlist)")
     return parser
+
+
+def parse_time(text):
+    units = {"s": 1, "m": 60, "h": 3600}
+    text = text.strip().lower()
+    if text[-1:] in units:
+        return int(float(text[:-1]) * units[text[-1]])
+    return int(text)
+
+
+VERDICT_TEXT = {
+    "no-harness": "no harness reaches it yet",
+    "not-reached": "the fuzzer never ran the call",
+    "reached": "the call ran; the condition never happened",
+    "condition-hit": "the condition happens and the code goes on",
+    "memory-error": "a sanitizer error follows",
+}
+
+
+def cmd_verify(args):
+    workspace = Workspace(Project.parse(args.project), args.workdir)
+    if not (workspace.scan_dir / "findings.json").exists():
+        raise ValueError(f"no findings in {workspace.scan_dir}; run `scan` first")
+    targets, other = verify(workspace, set(args.findings or []), parse_time(args.time), args.jobs, args.focus)
+    print(f"\n{workspace.project}:")
+    for t in targets:
+        verdict = t.get("verdict", "no-harness")
+        counts = f"reached by {t['reached_by']}/{t['inputs']} inputs, hit by {t['hit_by']}" \
+            if "inputs" in t else t.get("note", "")
+        where = f"{t['file']}:{t['line']}"
+        print(f"  #{t['finding']:<3} {where:28} {verdict:14} {VERDICT_TEXT[verdict]} ({counts})")
+        for e in t.get("errors", []):
+            print(f"        {e['kind']} in {e['where']} ({e['count']} inputs)")
+    if other:
+        print(f"  {len(other)} other sanitizer errors found on the way:")
+        for e in other:
+            print(f"        {e['kind']} in {e['where']} ({e['count']} inputs)")
+    print(f"Details: {workspace.verify_dir / 'targets.json'}")
+    return 0
 
 
 def cmd_scan(args):
@@ -100,9 +149,9 @@ def main(argv=None):
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
     try:
-        commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan}
+        commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan, "verify": cmd_verify}
         return commands[args.command](args)
-    except (ValueError, JoernError) as e:
+    except (ValueError, JoernError, FuzzError) as e:
         logging.error("%s", e)
         return 2
 

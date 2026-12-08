@@ -98,6 +98,6 @@ def export(cpg_path, callees, out_path, log_path, mode="callers"):
     workdir.mkdir(parents=True, exist_ok=True)
     _run([str(joern_home() / "joern"), "--script", str(EXPORT_SCRIPT),
           "--param", f"cpgFile={cpg_path.resolve()}", "--param", f"outFile={out_path.resolve()}",
-          "--param", "callees=" + ",".join(sorted(callees)), "--param", f"mode={mode}"],
+          "--param", "callees=" + (",".join(sorted(callees)) or "-"), "--param", f"mode={mode}"],
          workdir, log_path.resolve())
     shutil.rmtree(workdir, ignore_errors=True)

@@ -1,0 +1,260 @@
+"""Stage 5: find a fuzzing harness whose input reaches a finding's function.
+
+In order of preference:
+1. a harness the project already has (a file defining LLVMFuzzerTestOneInput) from which the
+   call graph reaches the function;
+2. a generated harness for a public function that takes a buffer, `f(int size, void *data)`,
+   and reaches the function;
+3. otherwise a skeleton for a person (or an LLM) to complete.
+
+Reaching is decided on the call graph by name, so calls through function pointers are
+missed; the replay after fuzzing measures what was really reached.
+"""
+
+import json
+import re
+from collections import deque
+from pathlib import Path
+
+from . import csyntax
+
+FUZZ_ENTRY = "LLVMFuzzerTestOneInput"
+SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
+MAX_SEED_BYTES = 1 << 20
+MAX_SEEDS = 64
+
+
+class CallGraph:
+    def __init__(self, functions):
+        self.functions = {}
+        for f in functions:
+            # a name may be defined twice (#ifdef variants, examples): keep every definition
+            self.functions.setdefault(f["name"], []).append(f)
+
+    @classmethod
+    def load(cls, path):
+        return cls(json.loads(Path(path).read_text())["functions"])
+
+    def calls(self, name):
+        return sorted({c for f in self.functions.get(name, []) for c in f["calls"]})
+
+    def path(self, starts, target):
+        """Shortest call chain from one of the start functions to target, or None."""
+        parents, queue = {s: None for s in starts}, deque(starts)
+        while queue:
+            name = queue.popleft()
+            if name == target:
+                chain = []
+                while name is not None:
+                    chain.append(name)
+                    name = parents[name]
+                return chain[::-1]
+            for callee in self.calls(name):
+                if callee not in parents:
+                    parents[callee] = name
+                    queue.append(callee)
+        return None
+
+    def definition(self, name):
+        defs = self.functions.get(name, [])
+        return defs[0] if defs else None
+
+
+def existing_harnesses(src):
+    """Harness files of the project: (path relative to src, functions the harness calls)."""
+    found = []
+    for path in sorted(src.rglob("*")):
+        if path.suffix not in SOURCE_SUFFIXES or not path.is_file():
+            continue
+        names = harness_calls(path)
+        if names is not None:
+            found.append((str(path.relative_to(src)), names))
+    return found
+
+
+def harness_calls(path):
+    """Functions the fuzz entry of a harness file calls, or None if it has no fuzz entry."""
+    code = path.read_text(errors="replace")
+    if FUZZ_ENTRY not in code:
+        return None
+    for node in csyntax.walk(csyntax.parse(code)):
+        if node.type == "function_definition" and FUZZ_ENTRY in csyntax.text(
+                node.child_by_field_name("declarator")):
+            return sorted({csyntax.callee(c) for c in csyntax.calls(node)} - {None})
+    return None
+
+
+# Public functions whose input is one buffer: signature (from Joern) -> how to call them.
+BUFFER_SIGNATURES = {
+    r"\(int,(const )?void\*\)": "{f}((int)size, (void *)data)",
+    r"\((const )?void\*,int\)": "{f}((void *)data, (int)size)",
+    r"\((const )?(unsigned char|uint8_t|char|void)\*,(size_t|unsigned int|unsigned long)\)":
+        "{f}((void *)data, size)",
+    r"\((size_t|unsigned int|unsigned long),(const )?(unsigned char|uint8_t|char|void)\*\)":
+        "{f}(size, (void *)data)",
+}
+
+
+BUFFER_NAMES = re.compile(r"(data|buf|buffer|mem|bytes|input|in|src|str|s)", re.I)
+SIZE_NAMES = re.compile(r"(size|sz|len|length|n|count|bytes|nbytes)", re.I)
+
+
+def buffer_call(signature, names=None):
+    """How to call a function whose arguments are one buffer and its size, or None.
+
+    Types alone don't tell `load(void *data, int size)` from `crop(void *im, int width)`, so
+    with the parameter names known, they must look like a buffer and a size."""
+    params = re.sub(r"^[^(]*", "", signature.replace(" *", "*"))
+    for pattern, call in BUFFER_SIGNATURES.items():
+        if re.fullmatch(pattern, params):
+            if names is not None and not _buffer_names(params, names):
+                return None
+            return call
+    return None
+
+
+def _buffer_names(params, names):
+    if len(names) != 2:
+        return False
+    first_is_pointer = "*" in params.strip("()").split(",")[0]
+    buf, size = names if first_is_pointer else names[::-1]
+    return bool(BUFFER_NAMES.fullmatch(buf) and SIZE_NAMES.fullmatch(size))
+
+
+def parameter_names(src, definition):
+    """Parameter names from the definition's source: `f(int size, void *data)` -> [size, data]."""
+    path = src / definition["file"]
+    if not path.is_file():
+        return None
+    lines = path.read_text(errors="replace").splitlines()
+    text = " ".join(lines[definition["line"] - 1:definition["line"] + 4])
+    m = re.search(rf"\b{re.escape(definition['name'])}\s*\(([^)]*)\)", text)
+    if not m:
+        return None
+    return [re.findall(r"\w+", p)[-1] if re.findall(r"\w+", p) else "" for p in m.group(1).split(",")]
+
+
+def is_static(src, definition):
+    """Is the function file-local? Looks at the lines just before its name."""
+    path = src / definition["file"]
+    if not path.is_file():
+        return True
+    lines = path.read_text(errors="replace").splitlines()
+    start = max(0, definition["line"] - 3)
+    head = " ".join(lines[start:definition["line"]])
+    head = head.split(definition["name"])[0] if definition["name"] in head else head
+    head = re.split(r"[;}]|\*/|^\s*#.*$", head)[-1]  # only this declaration, not the one before
+    return re.search(r"\bstatic\b", head) is not None
+
+
+def is_entry(src, definition):
+    """Can a harness call it? Library functions only: not static, not a program's main."""
+    return definition["name"] != "main" and not is_static(src, definition)
+
+
+def declaring_header(src, name):
+    """The project header that declares a function, e.g. src/gd.h for gdImageCreateFromBmpPtr."""
+    pattern = re.compile(rf"\b{re.escape(name)}\s*\(")
+    for path in sorted(src.rglob("*.h")):
+        if pattern.search(path.read_text(errors="replace")):
+            return path.relative_to(src)
+    return None
+
+
+def plan(src, graph, function):
+    """Pick or generate a harness that reaches function. Returns a dict describing it."""
+    best = None
+    for path, calls in existing_harnesses(src):
+        chain = graph.path(calls, function)
+        if chain and (best is None or len(chain) < len(best["chain"])):
+            best = {"kind": "existing", "file": path, "chain": chain}
+    if best:
+        return best
+
+    if function == "main":
+        return {"kind": "program", "code": None,
+                "note": "the call is in a program's main(): fuzz the program itself (not supported yet)"}
+
+    candidates = []
+    for name, defs in graph.functions.items():
+        d = defs[0]
+        call = buffer_call(d.get("signature", ""))
+        if call and is_entry(src, d) and buffer_call(d["signature"], parameter_names(src, d)):
+            chain = graph.path([name], function)
+            if chain:
+                candidates.append((len(chain), name, chain, call))
+    if candidates:
+        _, name, chain, call = min(candidates)
+        header = declaring_header(src, name)
+        return {"kind": "generated", "entry": name, "chain": chain,
+                "code": generated_harness(call.format(f=name), header)}
+
+    callers = public_callers(src, graph, function)
+    return {"kind": "needed", "entries": callers,
+            "code": skeleton(function, callers, graph)}
+
+
+def public_callers(src, graph, function, limit=5):
+    """Non-static functions that reach function: where a hand-written harness could start."""
+    found = []
+    for name, defs in graph.functions.items():
+        if is_entry(src, defs[0]):
+            chain = graph.path([name], function)
+            if chain:
+                found.append((len(chain), name))
+    return [name for _, name in sorted(found)[:limit]]
+
+
+def generated_harness(call, header):
+    include = f'#include "{Path(header).name}"\n' if header else ""
+    return (f"/* Generated by callsite-hunter: feeds the fuzzer's input to {call.split('(')[0]}. */\n"
+            f"{include}#include <stddef.h>\n#include <stdint.h>\n\n"
+            f"int {FUZZ_ENTRY}(const uint8_t *data, size_t size)\n{{\n"
+            f"\t(void){call};  /* the result is leaked on purpose: leak checks are off */\n"
+            f"\treturn 0;\n}}\n")
+
+
+def skeleton(function, callers, graph):
+    lines = [f"/* callsite-hunter found no harness that reaches {function}.",
+             " * Write one: turn the fuzzer's bytes into the arguments of a public function on",
+             " * the way to it, call it, and free what it returns. Functions that reach it:"]
+    for name in callers:
+        d = graph.definition(name)
+        chain = " -> ".join(graph.path([name], function) or [])
+        lines.append(f" *   {d.get('signature', '')} {name}   ({d['file']}:{d['line']}; {chain})")
+    lines += [" */", "#include <stddef.h>", "#include <stdint.h>", "",
+              f"int {FUZZ_ENTRY}(const uint8_t *data, size_t size)", "{",
+              "\t/* TODO */", "\treturn 0;", "}", ""]
+    return "\n".join(lines)
+
+
+def seeds(src, harness, out, limit=MAX_SEEDS):
+    """Starting inputs: the harness's own corpus, else project files whose extension appears in
+    the harness or entry name (fuzz_bmp_decode -> *.bmp). Returns how many were copied."""
+    out.mkdir(parents=True, exist_ok=True)
+    words = set(re.findall(r"[a-z0-9]+", _name_words(harness)))
+    files = []
+    if harness.get("file"):
+        base = (src / harness["file"]).parent
+        for corpus in base.rglob("*"):
+            if corpus.is_dir() and corpus.name.lower() in words:
+                files += sorted(p for p in corpus.rglob("*") if p.is_file())
+    if not files:
+        files = sorted(p for p in src.rglob("*") if p.is_file() and p.suffix
+                       and p.suffix[1:].lower() in words and p.suffix not in SOURCE_SUFFIXES | {".h"})
+    copied = 0
+    for i, path in enumerate(f for f in files if 0 < f.stat().st_size <= MAX_SEED_BYTES):
+        if copied >= limit:
+            break
+        (out / f"seed{i:03d}{path.suffix}").write_bytes(path.read_bytes())
+        copied += 1
+    if not copied:
+        (out / "seed000").write_bytes(b"\0" * 64)
+        copied = 1
+    return copied
+
+
+def _name_words(harness):
+    """Words in the harness and entry names: fuzz_bmp_decode, gdImageCreateFromBmpPtr -> bmp."""
+    names = [Path(harness.get("file", "")).stem, harness.get("entry", ""), *harness.get("chain", [])[:2]]
+    return " ".join(re.sub(r"([a-z])([A-Z])", r"\1 \2", n).replace("_", " ") for n in names).lower()

@@ -40,8 +40,30 @@ def nodeJson(n: StoredNode): String = {
   fields.mkString("{", ",", "}")
 }
 
+// mode=callgraph: every function defined in the project with the functions it calls by name.
+def exportCallGraph(outFile: String) = {
+  val out = new PrintWriter(outFile, "UTF-8")
+  val methods = cpg.method.isExternal(false).filterNot(_.name.startsWith("<")).l
+  out.print("{\"functions\":[")
+  methods.zipWithIndex.foreach { case (m, i) =>
+    if (i > 0) out.print(",")
+    val callees = m.call.filterNot(_.name.startsWith("<operator")).name.dedup.l.sorted
+    out.print(s"{\"name\":${esc(m.name)},\"file\":${esc(m.filename)},\"line\":${m.lineNumber.getOrElse(0)},")
+    out.print(s"\"line_end\":${m.lineNumberEnd.getOrElse(0)},\"signature\":${esc(m.signature)},")
+    out.print(callees.map(esc).mkString("\"calls\":[", ",", "]"))
+    out.print("}")
+  }
+  out.print("]}")
+  out.close()
+  println(s"exported the call graph of ${methods.size} functions to $outFile")
+}
+
 @main def exec(cpgFile: String, outFile: String, callees: String, mode: String = "callers") = {
   importCpg(cpgFile)
+  if (mode == "callgraph") {
+    exportCallGraph(outFile)
+    sys.exit(0)
+  }
   run.ossdataflow
   val names = callees.split(",").map(_.trim).filter(_.nonEmpty).toSeq
   // Functions that call a callee, and the callees' own definitions (for callee summaries).

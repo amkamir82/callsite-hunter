@@ -26,6 +26,7 @@ callsite-hunter = "callsite_hunter.__main__:main"
 packages = ["callsite_hunter", "callsite_hunter.backends"]
 
 [tool.setuptools.package-data]
+"callsite_hunter" = ["fuzz/*.h", "fuzz/Dockerfile"]
 "callsite_hunter.backends" = ["*.sc"]
 
 [tool.ruff]

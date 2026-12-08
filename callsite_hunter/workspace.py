@@ -61,3 +61,7 @@ class Workspace:
     @property
     def scan_dir(self):
         return self.dir / "3-scan"
+
+    @property
+    def verify_dir(self):
+        return self.dir / "5-verify"
