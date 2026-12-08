@@ -284,7 +284,7 @@ def _function_at(root, line):
 
 
 def _location(where):
-    """'bmp_read /work/src/src/gd_bmp.c:812:5' -> ('src/gd_bmp.c', 812)."""
+    """'parse_chunk /work/src/lib/decoder.c:812:5' -> ('lib/decoder.c', 812)."""
     m = re.search(r"(?:/work/src/)?([^\s:]+):(\d+)", where.split(" ", 1)[-1])
     if not m:
         return None, None
