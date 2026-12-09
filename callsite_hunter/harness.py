@@ -237,13 +237,14 @@ def skeleton(function, callers, graph):
     return "\n".join(lines)
 
 
-def seeds(src, harness, out, limit=MAX_SEEDS):
-    """Starting inputs: the harness's own corpus, else project files whose extension appears in
-    the harness or entry name (fuzz_bmp_decode -> *.bmp). Returns how many were copied."""
+def seeds(src, harness, out, limit=MAX_SEEDS, given=None):
+    """Starting inputs: the given folder (seeds written for a hand-made harness), else the
+    harness's own corpus, else project files whose extension appears in the harness or entry
+    name (fuzz_bmp_decode -> *.bmp). Returns how many were copied."""
     out.mkdir(parents=True, exist_ok=True)
     words = set(re.findall(r"[a-z0-9]+", _name_words(harness)))
-    files = []
-    if harness.get("file"):
+    files = sorted(p for p in given.rglob("*") if p.is_file()) if given else []
+    if not files and harness.get("file"):
         base = (src / harness["file"]).parent
         for corpus in base.rglob("*"):
             if corpus.is_dir() and corpus.name.lower() in words:

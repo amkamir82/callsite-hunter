@@ -161,6 +161,15 @@ class HarnessTest(unittest.TestCase):
         self.assertIsNone(harness.buffer_call("int(void*,int)", ["im", "width"]))
 
 
+    def test_seeds_given_with_a_hand_written_harness(self):
+        given = self.src / "given"
+        given.mkdir()
+        (given / "a.j2k").write_bytes(b"\xff\x4f")
+        (self.src / "lib" / "sample.img").write_bytes(b"IMG")
+        n = harness.seeds(self.src, {"name": "load_img"}, self.src / "out", given=given)
+        self.assertEqual((n, [p.read_bytes() for p in (self.src / "out").iterdir()]), (1, [b"\xff\x4f"]))
+
+
 class ReplayTest(unittest.TestCase):
     def test_probe_and_sanitizer_messages(self):
         out = Path(tempfile.mkdtemp())

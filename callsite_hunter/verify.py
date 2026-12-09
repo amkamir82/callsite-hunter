@@ -109,8 +109,10 @@ def verify(workspace, selected=None, seconds=600, jobs=4, focus=False):
 
     for name in harnesses:
         plan = next(t for t in fuzzed if t["harness"] == name)
+        own = out / "harnesses" / f"{name}.seeds"  # seeds that come with a hand-written harness
         n = harness.seeds(out / "src", {"file": plan["harness_source"].removeprefix("src/"),
-                                        "chain": plan["chain"]}, out / "seeds" / name)
+                                        "chain": plan["chain"]}, out / "seeds" / name,
+                          given=own if own.is_dir() else None)
         log.info("Harness %s: %d seed inputs", name, n)
 
     focus_functions = None
