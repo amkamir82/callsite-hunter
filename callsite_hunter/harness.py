@@ -64,15 +64,17 @@ class CallGraph:
     def _starts(self, names):
         return [(n, i) for n in names for i in range(len(self.functions.get(n, [])))]
 
-    def path(self, starts, target):
-        """Shortest call chain from one of the start functions to target, or None."""
+    def path(self, starts, target, file=None):
+        """Shortest call chain from one of the start functions to target (the definition in
+        file, when given: static functions of different files share names), or None."""
         if target in starts:
             return [target]
         nodes = self._starts(starts)
         parents, queue = dict.fromkeys(nodes), deque(nodes)
         while queue:
             node = queue.popleft()
-            if node[0] == target:
+            if node[0] == target and (file is None or node[1] is None
+                                      or self.functions[target][node[1]].get("file") == file):
                 chain = []
                 while node is not None:
                     chain.append(node[0])
@@ -221,11 +223,11 @@ def declaring_header(src, name):
     return None
 
 
-def plan(src, graph, function):
+def plan(src, graph, function, file=None):
     """Pick or generate a harness that reaches function. Returns a dict describing it."""
     # the harness named after the function's file first (format_tar.c -> tar_fuzzer: one that
     # takes every format reaches it too, but spends little time on it), then the shortest chain
-    found = best_harness(graph, function, existing_harnesses(src))
+    found = best_harness(graph, function, existing_harnesses(src), file)
     if found:
         path, chain = found
         return {"kind": "existing", "file": path, "chain": chain}
@@ -239,7 +241,7 @@ def plan(src, graph, function):
         d = defs[0]
         call = buffer_call(d.get("signature", ""))
         if call and is_entry(src, d) and buffer_call(d["signature"], parameter_names(src, d)):
-            chain = graph.path([name], function)
+            chain = graph.path([name], function, file)
             if chain:
                 candidates.append((len(chain), name, chain, call))
     if candidates:
@@ -253,16 +255,16 @@ def plan(src, graph, function):
             "code": skeleton(function, callers, graph)}
 
 
-def best_harness(graph, function, harnesses):
+def best_harness(graph, function, harnesses, file=None):
     """Of (harness, functions it calls) pairs, the one to fuzz function with: named after the
     function, then named after its file (format_tar.c -> tar_fuzzer: a harness that takes every
     format reaches it too, but spends little time on it), then the shortest chain. Returns
     (harness, chain) or None."""
-    defs = graph.functions.get(function) or [{}]
-    target_words = _words(Path(defs[0].get("file", "")).stem)
+    file = file or (graph.functions.get(function) or [{}])[0].get("file", "")
+    target_words = _words(Path(file).stem)
     ranked = []
     for path, calls in harnesses:
-        chain = graph.path(calls, function)
+        chain = graph.path(calls, function, file)
         stem = Path(path).stem
         if chain or stem == function:
             ranked.append((stem != function, -len(target_words & _words(stem)), len(chain or []),

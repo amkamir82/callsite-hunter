@@ -174,6 +174,18 @@ class HarnessTest(unittest.TestCase):
                          ["decode", "process", "decode_only", "undefined_helper"])
         self.assertNotIn("compress_only", graph.reachable("decode"))
 
+    def test_same_named_findings_go_to_their_files_harness(self):
+        graph = harness.CallGraph([
+            {"name": "open_a", "file": "a.c", "calls": ["scan_dir"]},
+            {"name": "open_b", "file": "b.c", "calls": ["scan_dir"]},
+            {"name": "scan_dir", "file": "a.c", "static": True, "calls": []},
+            {"name": "scan_dir", "file": "b.c", "static": True, "calls": []},
+        ])
+        harnesses = [("fuzz/a_fuzzer.c", ["open_a"]), ("fuzz/b_fuzzer.c", ["open_b"])]
+        self.assertEqual(harness.best_harness(graph, "scan_dir", harnesses, "b.c"),
+                         ("fuzz/b_fuzzer.c", ["open_b", "scan_dir"]))
+        self.assertIsNone(graph.path(["open_a"], "scan_dir", "b.c"))
+
     def test_static_functions_of_other_files_and_main_are_not_reached(self):
         graph = harness.CallGraph([
             {"name": "load", "file": "src/reader.c", "calls": [], "refs": ["color", "main"]},

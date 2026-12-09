@@ -43,7 +43,7 @@ def call_graph(workspace, commit):
 DECLARED_RE = re.compile(r"callsite-hunter:\s*reaches\s+([\w\s]+?)\s*\*/")
 
 
-def written_harness(written, function, graph):
+def written_harness(written, function, graph, file=None):
     """A hand-written harness takes over from a generated one (see harness.best_harness): one
     harness can serve many findings. A harness can also say what it reaches, for code the call
     graph misses (`/* callsite-hunter: reaches f g */`). Returns it and the chain, or (None, None)."""
@@ -51,7 +51,8 @@ def written_harness(written, function, graph):
         declared = {n for m in DECLARED_RE.findall(path.read_text(errors="replace")) for n in m.split()}
         if function in declared:
             return path, [path.stem, function]
-    found = harness.best_harness(graph, function, [(p, harness.harness_calls(p) or []) for p in written])
+    found = harness.best_harness(graph, function, [(p, harness.harness_calls(p) or []) for p in written],
+                                 file)
     return found if found else (None, None)
 
 
@@ -73,7 +74,7 @@ def prepare(workspace, selected=None):
     for number, finding in enumerate(findings, 1):
         if selected and number not in selected:
             continue
-        plan = harness.plan(out / "src", graph, finding["function"])
+        plan = harness.plan(out / "src", graph, finding["function"], finding["file"])
         target = {"finding": number, "file": finding["file"], "line": finding["line"],
                   "function": finding["function"], "code": finding["code"],
                   "status": finding["status"], "cves": finding["cves"], "plan": plan["kind"],
@@ -91,7 +92,7 @@ def prepare(workspace, selected=None):
                 todo.write_text(plan["code"])
                 target["todo"] = str(todo.relative_to(out))
             target["note"] = plan.get("note", f"write a harness: {todo.relative_to(out)}")
-        own, chain = written_harness(written, finding["function"], graph)
+        own, chain = written_harness(written, finding["function"], graph, finding["file"])
         if own:
             target.update(plan="hand-written", harness=f"own_{own.stem}",
                           harness_source=str(own.relative_to(out)), chain=chain)
