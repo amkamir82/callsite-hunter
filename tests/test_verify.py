@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from callsite_hunter import fuzz, harness, probe, verify
+from callsite_hunter import csyntax, fuzz, harness, probe, verify
 
 CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 
@@ -106,6 +106,13 @@ class ProbeTest(unittest.TestCase):
     def test_line_numbers_are_kept(self):
         lines = (self.tmp / "p.c").read_text().splitlines()
         self.assertEqual(lines[:2], ['#include "csh_probe.h"', "#line 1"])
+
+
+class FindCallTest(unittest.TestCase):
+    def test_call_through_a_pointer(self):
+        code = "void f(struct c *cinfo)\n{\n  buf = (*cinfo->mem->alloc_sarray)\n    (cinfo, 1, 2);\n}\n"
+        call = probe.find_call(csyntax.parse(code), 4, "alloc_sarray", "")
+        self.assertEqual(csyntax.callee_name(call), "alloc_sarray")
 
 
 class HarnessTest(unittest.TestCase):

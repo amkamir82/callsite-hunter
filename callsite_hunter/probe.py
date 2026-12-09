@@ -34,7 +34,8 @@ class ProbeError(Exception):
 def find_call(root, line, callee, code):
     """The call node at this line: same callee, preferring the same text."""
     found = [c for c in csyntax.calls(root)
-             if csyntax.callee(c) == callee and c.start_point[0] + 1 <= line <= c.end_point[0] + 1]
+             if callee in (csyntax.callee(c), csyntax.callee_name(c))  # f(...), (*p->f)(...)
+             and c.start_point[0] + 1 <= line <= c.end_point[0] + 1]
     if not found:
         raise ProbeError(f"no call of {callee} at line {line}")
     same = [c for c in found if csyntax.norm(csyntax.text(c)) == csyntax.norm(code)]
