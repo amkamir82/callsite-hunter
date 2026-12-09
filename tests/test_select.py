@@ -117,6 +117,17 @@ class TypeTwoTest(unittest.TestCase):
         self.assertEqual(fix("memset(h->bools, 1, n);",
                              "if (h->bools != NULL) return -1;\nmemset(h->bools, 1, n);").type_two(), [])
 
+    def test_casted_null_check(self):
+        self.assertEqual(fix("q = DestroyInfo(q);",
+                             "if (q == (Info *) NULL) return NULL;\nq = DestroyInfo(q);").type_two(), [])
+
+    def test_logging_is_not_a_sink(self):
+        # CVE-2018-16645 (ImageMagick): the fix bounds n; logging n is not what it protects
+        patterns = fix('LogEvent(Coder, "colors: %u", n);\nbuf = AcquireMemory(n, 4);',
+                       'if (n > size) return NULL;\nLogEvent(Coder, "colors: %u", n);\n'
+                       'buf = AcquireMemory(n, 4);').type_two()
+        self.assertEqual([p["callee"] for p in patterns], ["AcquireMemory"])
+
     def test_zero_check_is_a_value_rule(self):
         # CVE-2016-4302 (libarchive): a zero dictionary size must not reach Ppmd7_Alloc
         [p] = fix("Ppmd7_Alloc(&rar->ctx, rar->dict_size);",

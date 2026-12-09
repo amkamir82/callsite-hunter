@@ -130,7 +130,8 @@ class FunctionFix:
             else:
                 guarded, kind, failure = cs.calls(body), "enclosing", None
             for call in guarded:
-                if not cs.is_top_call(call) or not self.existed_before(call):
+                if not cs.is_top_call(call) or not self.existed_before(call) or \
+                        cs.is_reporting(cs.callee_name(call)):
                     continue
                 args, arg_nodes = cs.arguments(call), cs.argument_nodes(call)
                 critical = {i: sorted(t for t in checked if cs.mentions(a, t)) for i, a in enumerate(args)}

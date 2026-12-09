@@ -241,6 +241,17 @@ def terms(condition):
     return found
 
 
+# Calls that only report a value (log, trace, print, assert): passing an unchecked value to
+# them is harmless, so a fix's check is never about them. snprintf/sprintf write to a buffer
+# and are not in this list.
+REPORTING_RE = re.compile(r"^(printf|fprintf|vfprintf|puts|fputs|assert|perror|syslog)$"
+                          r"|log|trace|debug|dbg|warn|_msg$|message|report", re.I)
+
+
+def is_reporting(name):
+    return bool(REPORTING_RE.search(name or ""))
+
+
 def only_null_checked(condition, term):
     """Is the term only compared with NULL in the condition (`p == NULL`, `NULL != p`)? Such a
     check is about the call that produced p (type I), not about the calls p is passed to."""
@@ -256,7 +267,11 @@ def only_null_checked(condition, term):
             return False
         other = parent.child_by_field_name("right" if parent.child_by_field_name("left") == n or
                                            n in walk(parent.child_by_field_name("left")) else "left")
-        if norm(text(other)) not in NULL_NAMES | {"(void*)0", "((void*)0)"}:  # `n == 0` is a value check
+        while other is not None and other.type in ("cast_expression", "parenthesized_expression"):
+            other = other.child_by_field_name("value") or (other.named_children[-1]
+                                                          if other.named_children else None)
+        # `(QuantumInfo *) NULL` is NULL; `n == 0` is a value check, not a null check
+        if other is None or norm(text(other)) not in NULL_NAMES:
             return False
         found = True
     return found

@@ -110,6 +110,7 @@ def scan(workspace, refresh=False):
 
 
 MIN_DEVIANTS = 5
+MIN_JUDGED = 10  # with fewer judged call sites there is no "usual" way to call the callee
 
 
 def _deviance(sites, pattern, counts):
@@ -117,7 +118,7 @@ def _deviance(sites, pattern, counts):
     for this callee only if most of its call sites follow it. When most break it, the fix was
     about something specific to its own site, and the other "findings" are not deviations."""
     deviants = counts["finding"] + counts["weak"]
-    if deviants < MIN_DEVIANTS or counts["ok"] >= deviants:
+    if deviants < MIN_DEVIANTS or counts["ok"] + deviants < MIN_JUDGED or counts["ok"] >= deviants:
         return
     for site in sites:
         if site["pattern"] == pattern["id"] and site["verdict"] in ("finding", "weak"):
