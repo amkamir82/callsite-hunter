@@ -2,8 +2,8 @@
 
 A backend (Joern today, maybe LLVM later) exports functions in this JSON shape:
 
-  {"methods": [{
-      "name": "read_header_tga", "file": "src/gd_tga.c", "line": 150,
+  one JSON object per line (JSON Lines), one per function:
+  {   "name": "read_header_tga", "file": "src/gd_tga.c", "line": 150,
       "parameters": [{"name": "ctx", "type": "gdIOCtx*", "index": 1}],
       "entry": 1, "exit": 2,
       "nodes": [{"id": 7, "label": "CALL", "code": "gdGetBuf(...)", "name": "gdGetBuf",
@@ -12,7 +12,7 @@ A backend (Joern today, maybe LLVM later) exports functions in this JSON shape:
       "cfg": [[from, to], ...],            # control flow between expressions
       "ddg": [[from, to, "variable"], ...],  # a definition of variable reaching a use
       "conditions": [[control_structure, condition_root], ...]
-  }]}
+  }
 
 Node labels follow Joern's: CALL (including operators such as `<operator>.assignment`),
 IDENTIFIER, LITERAL, FIELD_IDENTIFIER, CONTROL_STRUCTURE, RETURN, BLOCK, METHOD, METHOD_RETURN.
@@ -270,7 +270,13 @@ def _dominators(entry, succ, pred):
     return dom
 
 
-def load(path):
+def iterate(path):
+    """The functions of an exported graph, one at a time (the file has one per line)."""
     with open(path) as f:
-        data = json.load(f)
-    return [Method(m) for m in data["methods"]]
+        for line in f:
+            if line.strip():
+                yield Method(json.loads(line))
+
+
+def load(path):
+    return list(iterate(path))

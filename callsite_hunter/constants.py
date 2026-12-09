@@ -3,6 +3,7 @@
 import ast
 import operator
 import re
+import warnings
 
 _OPS = {ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
         ast.FloorDiv: operator.floordiv, ast.LShift: operator.lshift, ast.RShift: operator.rshift,
@@ -24,7 +25,9 @@ def evaluate(text, names=None):
     if not text or len(text) > 200:
         return None
     try:
-        tree = ast.parse(text.replace("/", "//"), mode="eval")
+        with warnings.catch_warnings():  # macro bodies may hold strings with odd escapes
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text.replace("/", "//"), mode="eval")
     except SyntaxError:
         return None
 

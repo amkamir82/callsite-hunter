@@ -41,8 +41,8 @@ class MatchTest(unittest.TestCase):
         shutil.copytree(FIXTURE, src)
         joern.parse(src, cls.tmp / "cpg.bin", cls.tmp / "joern.log")
         joern.export(cls.tmp / "cpg.bin", ["gdGetBuf", "gdGetWord", "gdMalloc", "sscanf", "create"],
-                     cls.tmp / "graph.json", cls.tmp / "joern.log")
-        cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.json")}
+                     cls.tmp / "graph.jsonl", cls.tmp / "joern.log")
+        cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.jsonl")}
         constants = joern.constant_macros(src)
         exits = set(csyntax.exit_names(src)) | csyntax.DEFAULT_EXITS
         for m in cls.methods.values():

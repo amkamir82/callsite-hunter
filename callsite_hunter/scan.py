@@ -36,9 +36,10 @@ def prepare_source(workspace):
 
 
 def build_graph(workspace, commit, callees, refresh=False):
-    """Build the CPG and export the functions that call the callees; reuse earlier results."""
+    """Build the CPG and export the functions that call the callees; reuse earlier results.
+    Returns the path of the exported graph (one function per line)."""
     out = workspace.scan_dir
-    cpg, exported, meta_path, log_path = out / "cpg.bin", out / "graph.json", out / "graph.meta.json", \
+    cpg, exported, meta_path, log_path = out / "cpg.bin", out / "graph.jsonl", out / "graph.meta.json", \
         out / "joern.log"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     defines = joern.feature_flags(out / "src")
@@ -52,41 +53,58 @@ def build_graph(workspace, commit, callees, refresh=False):
     if refresh or meta.get("callees") != sorted(callees) or meta.get("exporter") != script \
             or not exported.exists():
         log.info("Exporting functions that call %d functions", len(callees))
+        (out / "graph.json").unlink(missing_ok=True)  # the older, single-document format
         joern.export(cpg, callees, exported, log_path)
         meta.update(callees=sorted(callees), exporter=script)
     meta_path.write_text(json.dumps(meta) + "\n")
-    return graph.load(exported)
+    return exported
 
 
 def scan(workspace, refresh=False):
+    """Match every call of a pattern's callee. Big projects export hundreds of MB of graph, so
+    callers are read and matched one at a time; only callee definitions stay in memory."""
     patterns = json.loads((workspace.select_dir / "patterns.json").read_text())
     if not patterns:
         raise ValueError("stage 2 found no patterns; nothing to scan for")
     workspace.scan_dir.mkdir(parents=True, exist_ok=True)
     commit = prepare_source(workspace)
-    methods = build_graph(workspace, commit, {p["callee"] for p in patterns}, refresh)
+    callees = {p["callee"] for p in patterns}
+    type_one = {p["callee"] for p in patterns if p["type"] == "I"}
+    exported = build_graph(workspace, commit, callees, refresh)
 
     constants = joern.constant_macros(workspace.scan_dir / "src")
     exits_path = workspace.select_dir / "exits.json"
     exits = set(json.loads(exits_path.read_text())) if exits_path.exists() else set()
     exits |= csyntax.DEFAULT_EXITS
-    other = load_definitions(workspace, commit, _called_functions(methods, patterns))
-    for m in methods + other:
-        m.constants = constants
-        m.exits = exits
+
+    # pass 1: keep the definitions (callees and what they hand parameters on to); note which
+    # functions the type I callees' values are handed to
+    kept, handed = [], set()
+    for m in graph.iterate(exported):
+        calling = any(m.calls(c) for c in callees)
+        if m.name in callees or not calling:
+            kept.append(m)
+        if calling:
+            handed |= _handed_to(m, type_one)
+    other = load_definitions(workspace, commit, sorted(handed - {m.name for m in kept}))
     definitions = {}
-    for m in methods + other:  # a function may be defined twice (#ifdef variants): keep the biggest
+    for m in kept + other:  # a function may be defined twice (#ifdef variants): keep the biggest
+        m.constants, m.exits = constants, exits
         if m.name not in definitions or len(m.nodes) > len(definitions[m.name].nodes):
             definitions[m.name] = m
 
-    sites, summary = [], []
-    for pattern in patterns:
-        counts = Counter()
-        callee = definitions.get(pattern["callee"])
-        for m in methods:
+    # pass 2: match the callers
+    sites, counts = [], {p["id"]: Counter() for p in patterns}
+    order = {p["id"]: i for i, p in enumerate(patterns)}
+    for m in graph.iterate(exported):
+        if not any(m.calls(c) for c in callees):
+            continue
+        m.constants, m.exits = constants, exits
+        for pattern in patterns:
+            callee = definitions.get(pattern["callee"])
             for call in m.calls(pattern["callee"]):
                 verdict = match.check(m, call, pattern, callee, definitions.get)
-                counts[verdict["verdict"]] += 1
+                counts[pattern["id"]][verdict["verdict"]] += 1
                 sites.append({
                     "pattern": pattern["id"], "cve": pattern["cve"], "type": pattern["type"],
                     "callee": pattern["callee"], "file": m.file, "line": m.node(call).get("line"),
@@ -94,8 +112,11 @@ def scan(workspace, refresh=False):
                     "learned_from": _learned_from(pattern, m),
                     **verdict,
                 })
-        _deviance(sites, pattern, counts)
-        summary.append((pattern["id"], pattern["type"], pattern["callee"], counts))
+    sites.sort(key=lambda s: (order[s["pattern"]], s["file"], s["line"] or 0))
+    summary = []
+    for pattern in patterns:
+        _deviance(sites, pattern, counts[pattern["id"]])
+        summary.append((pattern["id"], pattern["type"], pattern["callee"], counts[pattern["id"]]))
 
     findings = _merge_sites([s for s in sites if s["verdict"] in ("finding", "weak")])
     out = workspace.scan_dir
@@ -107,6 +128,32 @@ def scan(workspace, refresh=False):
                                         c["weak"], c["skip"]))) + "\n"
                   for pid, t, callee, c in summary))
     return commit, summary, findings
+
+
+def _handed_to(m, callees):
+    """Functions m passes a type I callee's value to: its result (`n = f(...)`) or what it
+    writes (`f(&n)`). Their own checks count for that value (callee summary)."""
+    terms = set()
+    for name in callees:
+        for call in m.calls(name):
+            parent, _ = m.value_parent(call)
+            if parent is not None and m.node(parent).get("name") == graph.ASSIGNMENT:
+                terms.add(graph.norm(m.code(m.arguments(parent)[0])))
+            for arg in m.arguments(call):
+                arg = m.strip(arg)
+                if m.node(arg).get("name") == graph.ADDRESS_OF and m.arguments(arg):
+                    terms.add(graph.norm(m.code(m.arguments(arg)[0])))
+                elif m.node(arg)["label"] == "IDENTIFIER":  # a pointer it writes through: `f(p)`, then `*p`
+                    terms.add(graph.norm("*" + m.code(arg)))
+    names = set()
+    if not terms:
+        return names
+    for call in m.calls():
+        if m.is_operator(call) or m.node(call).get("name") in callees:
+            continue
+        if any(graph.norm(m.code(d)) in terms for a in m.arguments(call) for d in m.descendants(a)):
+            names.add(m.node(call).get("name"))
+    return names
 
 
 MIN_DEVIANTS = 5
@@ -145,21 +192,10 @@ def _merge_sites(sites):
     return list(merged.values())
 
 
-def _called_functions(methods, patterns):
-    """Functions called next to a type I callee: a checked value may be handed to one of them,
-    and their own checks count (callee summary)."""
-    callees = {p["callee"] for p in patterns if p["type"] == "I"}
-    names = set()
-    for m in methods:
-        if any(m.calls(c) for c in callees):
-            names |= {m.node(c).get("name") for c in m.calls() if not m.is_operator(c)}
-    return sorted(n for n in names if n)
-
-
 def load_definitions(workspace, commit, names):
     """Graphs of the project's own definitions of these functions, exported once and cached."""
     out = workspace.scan_dir
-    path, meta_path = out / "definitions.json", out / "definitions.meta.json"
+    path, meta_path = out / "definitions.jsonl", out / "definitions.meta.json"
     script = hashlib.sha256(joern.EXPORT_SCRIPT.read_bytes()).hexdigest()[:16]
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     wanted = {"commit": commit, "names": names, "exporter": script}

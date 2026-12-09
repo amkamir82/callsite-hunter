@@ -33,8 +33,9 @@ def triage(workspace):
     targets = _load(verify_dir / "targets.json", [])
     errors = _load(verify_dir / "other-errors.json", [])
     cves = cve_details(workspace)
-    graph_path = scan / "callgraph.json"
-    exposed = exposed_functions(src, harness.CallGraph.load(graph_path)) if graph_path.exists() else None
+    from .verify import call_graph  # exported once by Joern and cached in 3-scan/
+    graph = call_graph(workspace, (scan / "src.commit").read_text().strip())
+    exposed = exposed_functions(src, graph)
 
     by_number = {t["finding"]: t for t in targets}
     items = []

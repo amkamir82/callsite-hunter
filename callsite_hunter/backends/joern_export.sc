@@ -95,9 +95,8 @@ def exportCallGraph(outFile: String) = {
   }
   val methods = (callers ++ definitions).distinctBy(_.id).sortBy(m => (m.filename, m.lineNumber.getOrElse(0)))
   val out = new PrintWriter(outFile, "UTF-8")
-  out.print("{\"methods\":[")
-  methods.zipWithIndex.foreach { case (m, i) =>
-    if (i > 0) out.print(",")
+  // one function per line (JSON Lines), so the scan can read big projects one at a time
+  methods.foreach { m =>
     val nodes = (m :: m.methodReturn :: m.ast.l).distinctBy(_.id)
     val ids = nodes.map(_.id).toSet
     val ast = nodes.flatMap(n => n._astOut.filter(c => ids.contains(c.id)).map(c => s"[${n.id},${c.id}]"))
@@ -116,9 +115,8 @@ def exportCallGraph(outFile: String) = {
     out.print(cfg.mkString("\"cfg\":[", ",", "],"))
     out.print(ddg.mkString("\"ddg\":[", ",", "],"))
     out.print(conditions.mkString("\"conditions\":[", ",", "]"))
-    out.print("}")
+    out.print("}\n")
   }
-  out.print("]}")
   out.close()
   println(s"exported ${methods.size} methods to $outFile")
 }
