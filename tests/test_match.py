@@ -73,6 +73,11 @@ class MatchTest(unittest.TestCase):
         self.assertVerdict("ret_count", RET, "ok", "count-used")
         self.assertVerdict("ret_returned", RET, "skip", "returned")
         self.assertVerdict("ret_unchecked", RET, "finding", "stored-unchecked")
+        self.assertVerdict("ret_field", RET, "skip", "stored-in-field")    # read elsewhere
+        self.assertVerdict("ret_nested", RET, "ok", "checked")          # declared in a nested block
+        m = self.methods["ret_nested"]
+        [call] = m.calls("gdGetBuf")
+        self.assertTrue(match._later_uses(m, m.parent[call], "got"))
 
     def test_scanf_compares_with_its_own_format(self):
         self.assertVerdict("scan_ok", SCANF, "ok", "checked")

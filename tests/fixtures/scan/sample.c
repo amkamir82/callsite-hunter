@@ -26,6 +26,9 @@ int ret_later(void *ctx, char *buf)
 int ret_count(void *ctx, char *buf) { int n = gdGetBuf(buf, 64, ctx); parse(buf, n); return 0; }
 int ret_returned(void *ctx, char *buf) { return gdGetBuf(buf, 10, ctx); }
 int ret_unchecked(void *ctx, char *buf) { int n = gdGetBuf(buf, 64, ctx); n = n * 2; use(n); return 0; }
+struct reader { int size; };
+int ret_field(void *ctx, char *buf, struct reader *r) { r->size = gdGetBuf(buf, 64, ctx); return 0; }
+int ret_nested(void *ctx, char *buf, int on) { int s = 0; if (on) { int got; got = gdGetBuf(buf, 10, ctx); if (got != 10) s = -1; } return s; }
 
 int scan_ok(const char *s) { int a, b; if (sscanf(s, "%d %d", &a, &b) != 2) return -1; return a + b; }
 int scan_short(const char *s) { int a, b, c; if (sscanf(s, "%d %d %d", &a, &b, &c) != 2) return -1; return a; }

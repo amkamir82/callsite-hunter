@@ -76,11 +76,12 @@ class FunctionFix:
         found = []
         for cond, stmt in self.new_conditions:
             for call in cs.calls(cond):
-                if cs.checked_directly(call, cond) and self._in_scope(call):
+                if cs.checked_directly(call, cond) and self._in_scope(call) and \
+                        not cs.is_arithmetic(cs.callee_name(call)):
                     found.append(self._type_one_pattern(call, call, cond, stmt))
         for call in cs.calls(self.post):
             var = _result_variable(call)
-            if not var or not self._in_scope(call):
+            if not var or not self._in_scope(call) or cs.is_arithmetic(cs.callee_name(call)):
                 continue
             new = {_span(c) for c, _ in self.new_conditions}
             for cond, stmt, value in _later_checks(call, var, new):

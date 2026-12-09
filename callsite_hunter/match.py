@@ -205,8 +205,11 @@ def _check_stored(m, call, assignment, pattern, root=None):
     """`r = f(...)`: look at every check of r, and at how r is used. root is set when the
     assignment itself is tested, as in `while ((n = f(...)) != EOF)`."""
     lhs = m.arguments(assignment)[0]
-    var = m.node(lhs).get("name") or norm(m.code(lhs))
-    uses = [d for d in _flow(m, lhs, var) if d != assignment and m.node(d)["label"] != "METHOD_RETURN"]
+    var = norm(m.code(lhs)) if m.is_operator(lhs) else (m.node(lhs).get("name") or norm(m.code(lhs)))
+    uses = [d for d in _flow(m, lhs, var) if d != assignment
+            and m.node(d)["label"] not in ("METHOD_RETURN", "METHOD_PARAMETER_OUT")]
+    if not uses and m.node(lhs)["label"] == "IDENTIFIER":
+        uses = _later_uses(m, assignment, var)
     verdicts = [_compare(m, call, assignment, root, pattern, variable=var)] if root is not None else []
     for use in uses:
         cond = m.enclosing_condition(use)
@@ -227,9 +230,33 @@ def _check_stored(m, call, assignment, pattern, root=None):
     if any(m.node(u)["label"] == "RETURN"
            or any(m.node(a)["label"] == "RETURN" for a in m.ancestors(u)) for u in uses):
         return Verdict("skip", "returned", detail=f"stored in {var} and returned to the caller")
+    if not uses and m.is_operator(lhs) and "FieldAccess" in (m.node(lhs).get("name") or ""):
+        return Verdict("skip", "stored-in-field", detail=f"stored in {m.code(lhs)}; it is used, or "
+                       "checked, wherever that field is read")
     if not uses:
         return Verdict("finding", "stored-unused", detail=f"stored in {var} but never used")
     return Verdict("finding", "stored-unchecked", detail=f"stored in {var} and used without a check")
+
+
+def _later_uses(m, start, var):
+    """Fallback when Joern has no data-flow edge for a stored value (it misses some, for example
+    a variable declared in a nested block): the later reads of the variable by name, up to the
+    next assignment to it, along the control flow."""
+    found, seen, stack = [], set(), list(m.succ.get(start, []))
+    while stack:
+        n = stack.pop()
+        if n in seen:
+            continue
+        seen.add(n)
+        node = m.node(n)
+        if node.get("name") == ASSIGNMENT and m.arguments(n) and m.code(m.arguments(n)[0]) == var:
+            found += [d for d in m.descendants(m.arguments(n)[1])
+                      if m.node(d)["label"] == "IDENTIFIER" and m.node(d).get("name") == var]
+            continue  # overwritten: later reads see the new value
+        if node["label"] == "IDENTIFIER" and node.get("name") == var and n != start:
+            found.append(n)
+        stack.extend(m.succ.get(n, []))
+    return found
 
 
 def _flow(m, start, var):

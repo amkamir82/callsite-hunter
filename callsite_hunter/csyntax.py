@@ -245,11 +245,22 @@ def terms(condition):
 # them is harmless, so a fix's check is never about them. snprintf/sprintf write to a buffer
 # and are not in this list.
 REPORTING_RE = re.compile(r"^(printf|fprintf|vfprintf|puts|fputs|assert|perror|syslog)$"
-                          r"|log|trace|debug|dbg|warn|_msg$|message|report", re.I)
+                          r"|log|trace|debug|dbg|warn|_msg$|message|report|progress", re.I)
 
 
 def is_reporting(name):
     return bool(REPORTING_RE.search(name or ""))
+
+
+# Pure arithmetic helpers (min, max, ceildiv, abs, clamp...) cannot fail: when a fix checks
+# their result, it checks the arithmetic of that one site, not a contract of the call.
+ARITHMETIC_RE = re.compile(r"(^|_)(min|max|abs|clamp|ceil|floor|round|div|mul|add|sub|"
+                           r"ceildiv|floordiv|floordivpow2|ceildivpow2|adds|muls)($|_|s$)"
+                           r"|^Magick(Min|Max|Absolute)|^(f?min|f?max|abs|labs|llabs|fabs)f?$", re.I)
+
+
+def is_arithmetic(name):
+    return bool(ARITHMETIC_RE.search(name or ""))
 
 
 def only_null_checked(condition, term):

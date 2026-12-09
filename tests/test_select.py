@@ -117,6 +117,15 @@ class TypeTwoTest(unittest.TestCase):
         self.assertEqual(fix("memset(h->bools, 1, n);",
                              "if (h->bools != NULL) return -1;\nmemset(h->bools, 1, n);").type_two(), [])
 
+    def test_arithmetic_result_is_not_a_contract(self):
+        # CVE-2016-5157 (openjpeg): checking a min() result checks that site's arithmetic
+        self.assertEqual(fix("w = uint_min(a, b);\nuse(w);",
+                             "w = uint_min(a, b);\nif (w == 0) return 0;\nuse(w);").type_one(), [])
+        for name in ("opj_uint_min", "MagickMax", "opj_int_ceildiv", "fabs", "int_floordivpow2"):
+            self.assertTrue(csyntax.is_arithmetic(name), name)
+        for name in ("read_ahead", "GetBlobSize", "exif_get_long", "admin_check", "submit"):
+            self.assertFalse(csyntax.is_arithmetic(name), name)
+
     def test_casted_null_check(self):
         self.assertEqual(fix("q = DestroyInfo(q);",
                              "if (q == (Info *) NULL) return NULL;\nq = DestroyInfo(q);").type_two(), [])
