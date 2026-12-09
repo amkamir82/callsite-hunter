@@ -109,7 +109,7 @@ def verify(workspace, selected=None, seconds=600, jobs=4, focus=False):
 
     for name in harnesses:
         plan = next(t for t in fuzzed if t["harness"] == name)
-        own = out / "harnesses" / f"{name}.seeds"  # seeds that come with a hand-written harness
+        own = out / "harnesses" / f"{name.removeprefix('own_')}.seeds"  # with a hand-written harness
         n = harness.seeds(out / "src", {"file": plan["harness_source"].removeprefix("src/"),
                                         "chain": plan["chain"]}, out / "seeds" / name,
                           given=own if own.is_dir() else None)
@@ -143,8 +143,10 @@ def judge(target, records, out):
     reached = [r for r in records if pid in r["reach"]]
     hits = [r for r in records if pid in r["hit"]]
     has_condition = bool((target.get("probe") or {}).get("condition"))
+    # With a condition, an error counts once the condition held before it. Without one, the
+    # call itself must still be running: its line is on the error's stack.
     errors = [r for r in records if r["error"] and (
-        pid in r["error"]["after_hits"] or (not has_condition and pid in r["reach"]))]
+        pid in r["error"]["after_hits"] or (not has_condition and _inside(r["error"], target)))]
     target["inputs"] = len(records)
     target["reached_by"] = len(reached)
     target["hit_by"] = len(hits)
@@ -158,6 +160,15 @@ def judge(target, records, out):
     else:
         target["verdict"] = "not-reached"
     target["evidence"] = _keep(out, f"finding{pid}", (errors or hits)[:EVIDENCE_PER_FINDING])
+
+
+def _inside(error, target):
+    """Did the error happen inside the finding's call (its file and line are on the stack)?"""
+    for _, where in error["frames"]:
+        m = re.match(r"(.*?):(\d+)(?::\d+)?$", where)
+        if m and m[1].endswith("/" + target["file"]) and int(m[2]) == target["line"]:
+            return True
+    return False
 
 
 def other_errors(replays, probe_ids, out):

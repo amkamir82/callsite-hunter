@@ -55,7 +55,7 @@ class CallGraph:
                     chain.append(name)
                     name = parents[name]
                 return chain[::-1]
-            for callee in self.calls(name):
+            for callee in self.calls(name) + self.callbacks(name):
                 if callee not in parents:
                     parents[callee] = name
                     queue.append(callee)

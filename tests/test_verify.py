@@ -170,6 +170,18 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual((n, [p.read_bytes() for p in (self.src / "out").iterdir()]), (1, [b"\xff\x4f"]))
 
 
+class JudgeTest(unittest.TestCase):
+    def test_reach_only_error_must_be_inside_the_call(self):
+        from callsite_hunter import verify
+        target = {"file": "lib/dec.c", "line": 40, "probe": {"kind": "reach", "condition": None}}
+        inside = {"kind": "overflow", "after_hits": [], "frames": [
+            ["inner", "/work/src/lib/math.c:9:3"], ["decode", "/work/src/lib/dec.c:40:5"]]}
+        later = {"kind": "overflow", "after_hits": [], "frames": [
+            ["inner", "/work/src/lib/math.c:9:3"], ["decode", "/work/src/lib/dec.c:55:5"]]}
+        self.assertTrue(verify._inside(inside, target))
+        self.assertFalse(verify._inside(later, target))
+
+
 class ReplayTest(unittest.TestCase):
     def test_probe_and_sanitizer_messages(self):
         out = Path(tempfile.mkdtemp())

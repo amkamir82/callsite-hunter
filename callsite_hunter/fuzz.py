@@ -21,7 +21,8 @@ DOCKERFILE = Path(__file__).with_name("fuzz") / "Dockerfile"
 IMAGE = "callsite-hunter-fuzz"
 # System libraries a project may use; only those installed are linked, and --as-needed drops
 # the ones it doesn't use.
-LIBS = ("$(for l in z png jpeg freetype fontconfig webp sharpyuv tiff m pthread stdc++; do "
+LIBS = ("$(for l in z png jpeg freetype fontconfig webp sharpyuv tiff lzma bz2 zstd lz4 xml2 crypto "
+        "m pthread stdc++; do "
         "echo 'int main(void){return 0;}' | clang -x c - -l$l -o /dev/null 2>/dev/null "
         "&& printf -- '-l%s ' $l; done)")
 
@@ -110,9 +111,16 @@ def default_recipe(src):
     return 'cp -r src "$BUILD/src" && make -C "$BUILD/src" -j"$JOBS" CC="$CC" CFLAGS="$CFLAGS"\n'
 
 
+# UBSan is enabled here rather than with AFL_USE_UBSAN, which appends -fsanitize=undefined after
+# our flags. -fsanitize=function (part of it for C since clang 17) flags calls through a pointer
+# cast to another function type, an idiom C libraries use for callbacks; as a fatal error it
+# would stop every input at the first such call, so it is left out.
+UBSAN = "-fsanitize=undefined -fno-sanitize=function -fno-sanitize-recover=undefined"
+CFLAGS = "-g -O1 $SAN"
+
 VARIANTS = {
-    "asan": "export AFL_USE_ASAN=1 AFL_USE_UBSAN=1",
-    "cmplog": "export AFL_LLVM_CMPLOG=1",
+    "asan": f'export AFL_USE_ASAN=1 SAN="{UBSAN}"',
+    "cmplog": 'export AFL_LLVM_CMPLOG=1 SAN=""',
 }
 
 
@@ -140,7 +148,8 @@ def build(verify_dir, harnesses, log_path, jobs=4, focus=None):
                         f'-Wl,--start-group $(find "$BUILD" -name "*.a") -Wl,--end-group '
                         f'-Wl,--as-needed {LIBS} -o bin/{name}{suffix}')
         parts.append(f'( {env}; {allow}\n'
-                     f'  export CC=afl-clang-fast CXX=afl-clang-fast++ CFLAGS="-g -O1" JOBS={jobs} '
+                     f'  export CC=afl-clang-fast CXX=afl-clang-fast++ CFLAGS="{CFLAGS}" CXXFLAGS="{CFLAGS}" '
+                     f'JOBS={jobs} '
                      f'BUILD=build/{variant}\n'
                      f'  rm -rf "$BUILD" && mkdir -p "$BUILD"\n'
                      f'  bash -euo pipefail recipe.sh\n  ' + "\n  ".join(link) + "\n)")
