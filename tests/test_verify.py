@@ -182,6 +182,13 @@ class JudgeTest(unittest.TestCase):
         self.assertFalse(verify._inside(later, target))
 
 
+class MemoryTest(unittest.TestCase):
+    def test_fuzzers_share_the_container(self):
+        total = fuzz.container_memory_mb()
+        self.assertLessEqual(total, 8192)
+        self.assertLessEqual(fuzz.instance_memory_mb(4) * 4, total)
+
+
 class ReplayTest(unittest.TestCase):
     def test_probe_and_sanitizer_messages(self):
         out = Path(tempfile.mkdtemp())

@@ -7,6 +7,7 @@ builds of the library:
 """
 
 import hashlib
+import itertools
 import logging
 import os
 import re
@@ -65,10 +66,32 @@ def image():
     return tag
 
 
-def run(workdir, script, log_path, cpus=4, memory="8g", timeout=None):
-    """Run a shell script in the container with workdir mounted at /work."""
+_COUNTER = itertools.count()
+
+
+def container_memory_mb():
+    """Memory for one container: half of the machine's RAM, at most 8 GB, so the desktop and
+    other work keep room (a fuzzer that leaks would otherwise squeeze the whole machine)."""
+    try:
+        total = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1 << 20)
+    except (ValueError, OSError):
+        total = 8192
+    return max(1024, min(8192, total // 2))
+
+
+def instance_memory_mb(jobs):
+    """Memory one fuzzer instance may use before ASan stops it (reported as out-of-memory)."""
+    return max(512, container_memory_mb() // (jobs + 1))
+
+
+def run(workdir, script, log_path, cpus=4, memory=None, timeout=None):
+    """Run a shell script in the container with workdir mounted at /work. The container is
+    stopped if this process is interrupted, so no fuzzer is left running on its own."""
     workdir = Path(workdir).resolve()
-    args = ["run", "--rm", "--network", "none", "--cpus", str(cpus), "--memory", memory,
+    name = f"callsite-hunter-{os.getpid()}-{next(_COUNTER)}"
+    args = ["run", "--rm", "--name", name, "--network", "none", "--cpus", str(cpus),
+            "--memory", f"{memory or container_memory_mb()}m",
+            "--memory-swap", f"{memory or container_memory_mb()}m",  # no swap on top
             "--user", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp",
             "-v", f"{workdir}:/work", "-w", "/work", image(), "bash", "-euo", "pipefail", "-c", script]
     with open(log_path, "a") as out:
@@ -77,7 +100,11 @@ def run(workdir, script, log_path, cpus=4, memory="8g", timeout=None):
         try:
             result = _docker(args, stdout=out, stderr=subprocess.STDOUT, timeout=timeout)
         except subprocess.TimeoutExpired as e:
+            _docker(["stop", "-t", "5", name], capture_output=True)
             raise FuzzError(f"the container ran longer than {timeout}s; see {log_path}") from e
+        except BaseException:  # Ctrl-C, SIGTERM (see __main__), or anything else: don't leave it running
+            _docker(["stop", "-t", "5", name], capture_output=True)
+            raise
     if result.returncode != 0:
         raise FuzzError(f"the container failed (exit {result.returncode}); see {log_path}")
 
@@ -188,13 +215,17 @@ FUZZ_ENV = ("AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHE
 
 
 def fuzz(verify_dir, name, seconds, log_path, jobs=1):
-    """Fuzz one harness for this many seconds; jobs > 1 adds secondary instances."""
+    """Fuzz one harness for this many seconds; jobs > 1 adds secondary instances. Each instance
+    gets a share of the container's memory: an input that needs more is an out-of-memory error."""
     out = f"out/{name}"
+    limit = instance_memory_mb(jobs)
+    env = FUZZ_ENV.replace("symbolize=0", f"symbolize=0:hard_rss_limit_mb={limit}:"
+                                          f"malloc_limit_mb={limit}:quarantine_size_mb=64")
     common = f"-i seeds/{name} -o {out} -V {seconds} -t 2000 -m none"
-    cmds = [f"rm -rf {out}", f"{FUZZ_ENV} afl-fuzz -M main {common} -c bin/{name}.cmplog -- bin/{name} "
+    cmds = [f"rm -rf {out}", f"{env} afl-fuzz -M main {common} -c bin/{name}.cmplog -- bin/{name} "
                              f"> {out}.main.log 2>&1 &"]
     for i in range(1, jobs):
-        cmds.append(f"{FUZZ_ENV} afl-fuzz -S s{i} {common} -- bin/{name} > {out}.s{i}.log 2>&1 &")
+        cmds.append(f"{env} afl-fuzz -S s{i} {common} -- bin/{name} > {out}.s{i}.log 2>&1 &")
     cmds.append("wait")
     run(verify_dir, "mkdir -p out\n" + "\n".join(cmds), log_path, cpus=jobs, timeout=seconds + 600)
 

@@ -3,6 +3,7 @@
 import argparse
 import logging
 import os
+import signal
 import sys
 from collections import Counter
 
@@ -216,6 +217,9 @@ def cmd_collect(args):
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    # SIGTERM (kill, a closed terminal) becomes SystemExit, so cleanups such as stopping a
+    # fuzzing container still run
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                         format="%(levelname)s %(message)s")
     try:
