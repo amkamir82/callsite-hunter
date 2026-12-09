@@ -139,10 +139,12 @@ def default_recipe(src):
 
 
 # UBSan is enabled here rather than with AFL_USE_UBSAN, which appends -fsanitize=undefined after
-# our flags. -fsanitize=function (part of it for C since clang 17) flags calls through a pointer
-# cast to another function type, an idiom C libraries use for callbacks; as a fatal error it
-# would stop every input at the first such call, so it is left out.
-UBSAN = "-fsanitize=undefined -fno-sanitize=function -fno-sanitize-recover=undefined"
+# our flags. The checks are OSS-Fuzz's, which leaves out three that stop inputs on harmless code:
+# function (a callback called through a pointer cast to another function type, a common C idiom),
+# nonnull-attribute (memcpy(d, NULL, 0)) and pointer-overflow (NULL + 1 that is never read).
+UBSAN = ("-fsanitize=array-bounds,bool,builtin,enum,float-divide-by-zero,integer-divide-by-zero,"
+         "null,object-size,return,returns-nonnull-attribute,shift,signed-integer-overflow,"
+         "unreachable,vla-bound -fno-sanitize-recover=all")
 CFLAGS = "-g -O1 $SAN"
 
 VARIANTS = {
@@ -210,13 +212,15 @@ def harness_includes(verify_dir, harness):
 # ---------------------------------------------------------------- fuzz and replay
 
 FUZZ_ENV = ("AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 "
-            "AFL_NO_AFFINITY=1 ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:symbolize=0 "
+            "AFL_NO_AFFINITY=1 "
+            "ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:abort_on_error=1:symbolize=0 "
             "UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1")
 
 
 def fuzz(verify_dir, name, seconds, log_path, jobs=1):
     """Fuzz one harness for this many seconds; jobs > 1 adds secondary instances. Each instance
-    gets a share of the container's memory: an input that needs more is an out-of-memory error."""
+    gets a share of the container's memory. A failed allocation returns NULL, as it would without
+    sanitizers, so code that checks it carries on and code that doesn't crashes."""
     out = f"out/{name}"
     limit = instance_memory_mb(jobs)
     env = FUZZ_ENV.replace("symbolize=0", f"symbolize=0:hard_rss_limit_mb={limit}:"
@@ -236,7 +240,8 @@ find "out/$H" \( -path "*/queue/id:*" -o -path "*/crashes/id:*" \) -type f > "re
 i=0
 while read -r f; do
   i=$((i+1))
-  CSH_MODE=log ASAN_OPTIONS=detect_leaks=0:symbolize=1 UBSAN_OPTIONS=print_stacktrace=1 \
+  CSH_MODE=log UBSAN_OPTIONS=print_stacktrace=1 \
+  ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:symbolize=1 \
     timeout 10 "bin/$H" "$f" > "replay/$H/$i.log" 2>&1 || true
   echo "$f" >> "replay/$H/$i.log"
 done < "replay/$H.inputs"
@@ -251,7 +256,7 @@ def replay(verify_dir, name, log_path):
 # ---------------------------------------------------------------- reading results
 
 PROBE_RE = re.compile(r"^CSH (reach|hit) (\d+)$", re.M)
-SANITIZER_RE = re.compile(r"^(?:==\d+==)?ERROR: (\w+Sanitizer): ([\w-]+)"
+SANITIZER_RE = re.compile(r"^(?:==\d+==)?ERROR: (\w+Sanitizer): ([\w-]+(?: of memory)?)"
                           r"|^(\S+:\d+:\d+): runtime error: (.*)$", re.M)
 FRAME_RE = re.compile(r"^\s+#(\d+) 0x[0-9a-f]+ in (\S+) (\S+)$", re.M)
 
