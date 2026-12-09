@@ -215,6 +215,13 @@ class HarnessTest(unittest.TestCase):
         own, chain = verify.written_harness(written, "read_info", self.graph)  # in lib/img.c
         self.assertEqual((own.name, chain), ("img.cc", ["load_ptr", "load_ctx", "read_info"]))
 
+    def test_hand_written_harness_declares_what_it_reaches(self):
+        (self.src / "enc.c").write_text("/* callsite-hunter: reaches smart_crop\n   other_one */\n"
+                                        "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n)"
+                                        "\n{ return 0; }\n")
+        own, chain = verify.written_harness([self.src / "enc.c"], "other_one", self.graph)
+        self.assertEqual((own.name, chain), ("enc.c", ["enc", "other_one"]))
+
     def test_seed_suffixes(self):
         words = {"iso9660", "rar5", "7zip", "read", "png", "libjpeg"}
         self.assertEqual([s for s in ("iso", "rar", "7z", "re", "png", "zip", "h", "jpg") if

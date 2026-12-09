@@ -40,9 +40,17 @@ def call_graph(workspace, commit):
     return harness.CallGraph.load(path)
 
 
+DECLARED_RE = re.compile(r"callsite-hunter:\s*reaches\s+([\w\s]+?)\s*\*/")
+
+
 def written_harness(written, function, graph):
     """A hand-written harness takes over from a generated one (see harness.best_harness): one
-    harness can serve many findings. Returns it and the chain of calls, or (None, None)."""
+    harness can serve many findings. A harness can also say what it reaches, for code the call
+    graph misses (`/* callsite-hunter: reaches f g */`). Returns it and the chain, or (None, None)."""
+    for path in written:
+        declared = {n for m in DECLARED_RE.findall(path.read_text(errors="replace")) for n in m.split()}
+        if function in declared:
+            return path, [path.stem, function]
     found = harness.best_harness(graph, function, [(p, harness.harness_calls(p) or []) for p in written])
     return found if found else (None, None)
 

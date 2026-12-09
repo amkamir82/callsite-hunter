@@ -370,7 +370,10 @@ def uudecode(data):
             except binascii.Error:
                 # some encoders pad lines differently: decode the length the line claims
                 n = (line[0] - 32) & 63
-                out += binascii.a2b_uu(line[: 1 + (n + 2) // 3 * 4])[:n]
+                try:
+                    out += binascii.a2b_uu(line[: 1 + (n + 2) // 3 * 4])[:n]
+                except binascii.Error:
+                    return b""  # not uuencoded after all: not a seed
     return bytes(out)
 
 
