@@ -114,9 +114,24 @@ def existing_harnesses(src):
     return found
 
 
+LOCAL_SOURCE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+\.(?:c|cc|cpp|cxx))"', re.M)
+
+
+def _with_included_sources(path, depth=3):
+    """A harness and the source files it includes: a wrapper that sets a macro and includes the
+    project's harness (`#define FUZZ_FORMAT X` / `#include "../src/fuzz/format_fuzzer.cc"`)."""
+    code = path.read_text(errors="replace")
+    if depth:
+        for name in LOCAL_SOURCE_RE.findall(code):
+            included = path.parent / name
+            if included.is_file():
+                code += "\n" + _with_included_sources(included, depth - 1)
+    return code
+
+
 def harness_calls(path):
     """Functions the fuzz entry of a harness file calls, or None if it has no fuzz entry."""
-    code = path.read_text(errors="replace")
+    code = _with_included_sources(path)
     if FUZZ_ENTRY not in code:
         return None
     for node in csyntax.walk(csyntax.parse(code)):
@@ -210,15 +225,9 @@ def plan(src, graph, function):
     """Pick or generate a harness that reaches function. Returns a dict describing it."""
     # the harness named after the function's file first (format_tar.c -> tar_fuzzer: one that
     # takes every format reaches it too, but spends little time on it), then the shortest chain
-    defs = graph.functions.get(function) or [{}]
-    target_words = _words(Path(defs[0].get("file", "")).stem)
-    ranked = []
-    for path, calls in existing_harnesses(src):
-        chain = graph.path(calls, function)
-        if chain:
-            ranked.append((-len(target_words & _words(Path(path).stem)), len(chain), path, chain))
-    if ranked:
-        _, _, path, chain = min(ranked)
+    found = best_harness(graph, function, existing_harnesses(src))
+    if found:
+        path, chain = found
         return {"kind": "existing", "file": path, "chain": chain}
 
     if function == "main":
@@ -242,6 +251,23 @@ def plan(src, graph, function):
     callers = public_callers(src, graph, function)
     return {"kind": "needed", "entries": callers,
             "code": skeleton(function, callers, graph)}
+
+
+def best_harness(graph, function, harnesses):
+    """Of (harness, functions it calls) pairs, the one to fuzz function with: named after the
+    function, then named after its file (format_tar.c -> tar_fuzzer: a harness that takes every
+    format reaches it too, but spends little time on it), then the shortest chain. Returns
+    (harness, chain) or None."""
+    defs = graph.functions.get(function) or [{}]
+    target_words = _words(Path(defs[0].get("file", "")).stem)
+    ranked = []
+    for path, calls in harnesses:
+        chain = graph.path(calls, function)
+        stem = Path(path).stem
+        if chain or stem == function:
+            ranked.append((stem != function, -len(target_words & _words(stem)), len(chain or []),
+                           str(path), path, chain or []))
+    return min(ranked)[-2:] if ranked else None
 
 
 def public_callers(src, graph, function, limit=5):

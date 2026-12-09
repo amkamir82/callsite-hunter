@@ -201,6 +201,20 @@ class HarnessTest(unittest.TestCase):
         self.assertEqual((n, [p.read_bytes() for p in (self.src / "out").iterdir()]),
                          (1, [b"Rar!\x1a\x07\x01\x00"]))
 
+    def test_wrapper_harnesses_include_the_project_harness(self):
+        (self.src / "fuzz").mkdir()
+        (self.src / "fuzz" / "format_fuzzer.cc").write_text(
+            'extern "C" int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n)\n'
+            "{ load_ptr((int)n, (void *)d); return 0; }\n")
+        (self.src / "own").mkdir()
+        for name in ("crop", "img"):
+            (self.src / "own" / f"{name}.cc").write_text(
+                f'#define FORMAT {name}\n#include "../fuzz/format_fuzzer.cc"\n')
+        self.assertEqual(harness.harness_calls(self.src / "own" / "img.cc"), ["load_ptr"])
+        written = [self.src / "own" / "crop.cc", self.src / "own" / "img.cc"]
+        own, chain = verify.written_harness(written, "read_info", self.graph)  # in lib/img.c
+        self.assertEqual((own.name, chain), ("img.cc", ["load_ptr", "load_ctx", "read_info"]))
+
     def test_seed_suffixes(self):
         words = {"iso9660", "rar5", "7zip", "read", "png", "libjpeg"}
         self.assertEqual([s for s in ("iso", "rar", "7z", "re", "png", "zip", "h", "jpg") if

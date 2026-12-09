@@ -41,14 +41,10 @@ def call_graph(workspace, commit):
 
 
 def written_harness(written, function, graph):
-    """A hand-written harness takes over from a generated one: the one named after the function,
-    else the first that reaches it, so one harness can serve many findings. Returns it and the
-    chain of calls, or (None, None)."""
-    for own in sorted(written, key=lambda p: (p.stem != function, p.name)):
-        chain = graph.path(harness.harness_calls(own) or [], function)
-        if chain or own.stem == function:
-            return own, chain or []
-    return None, None
+    """A hand-written harness takes over from a generated one (see harness.best_harness): one
+    harness can serve many findings. Returns it and the chain of calls, or (None, None)."""
+    found = harness.best_harness(graph, function, [(p, harness.harness_calls(p) or []) for p in written])
+    return found if found else (None, None)
 
 
 def prepare(workspace, selected=None):
@@ -63,7 +59,8 @@ def prepare(workspace, selected=None):
     shutil.copytree(scan / "src", out / "src", symlinks=True)
     (out / "harnesses").mkdir(parents=True, exist_ok=True)
 
-    written = [p for p in (out / "harnesses").glob("*.c") if not p.name.startswith(("todo_", "csh_"))]
+    written = [p for p in sorted((out / "harnesses").iterdir()) if p.suffix in harness.SOURCE_SUFFIXES
+               and not p.name.startswith(("todo_", "csh_"))]
     targets, by_file = [], defaultdict(list)
     for number, finding in enumerate(findings, 1):
         if selected and number not in selected:
