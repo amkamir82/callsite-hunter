@@ -11,6 +11,7 @@ Reaching is decided on the call graph by name, so calls through function pointer
 missed; the replay after fuzzing measures what was really reached.
 """
 
+import binascii
 import json
 import re
 from collections import deque
@@ -22,6 +23,7 @@ FUZZ_ENTRY = "LLVMFuzzerTestOneInput"
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
 MAX_SEED_BYTES = 1 << 20
 MAX_SEEDS = 64
+SUFFIX_ALIASES = {"jpg": "jpeg", "tif": "tiff", "lzh": "lha"}
 
 
 class CallGraph:
@@ -44,22 +46,56 @@ class CallGraph:
         whenever the function that registered them did."""
         return sorted({c for f in self.functions.get(name, []) for c in f.get("refs", [])})
 
+    def _successors(self, node):
+        """Definitions node calls or registers. A name is resolved to the caller's own file when
+        it is defined there, else to the definitions other files can see: not static ones
+        (libraries reuse names: a static process_data() in both the encoder and the decoder;
+        an example program's static color() is not the library's `color` variable). No one
+        calls main."""
+        name, i = node
+        here = self.functions[name][i]
+        for callee in sorted(set(here["calls"]) | set(here.get("refs", [])) - {"main"}):
+            defs = self.functions.get(callee, [])
+            local = [j for j, d in enumerate(defs) if d.get("file") == here.get("file")]
+            visible = local or [j for j, d in enumerate(defs) if not d.get("static")]
+            for j in visible or [None]:  # None: called, defined nowhere it can see
+                yield callee, j
+
+    def _starts(self, names):
+        return [(n, i) for n in names for i in range(len(self.functions.get(n, [])))]
+
     def path(self, starts, target):
         """Shortest call chain from one of the start functions to target, or None."""
-        parents, queue = {s: None for s in starts}, deque(starts)
+        if target in starts:
+            return [target]
+        nodes = self._starts(starts)
+        parents, queue = dict.fromkeys(nodes), deque(nodes)
         while queue:
-            name = queue.popleft()
-            if name == target:
+            node = queue.popleft()
+            if node[0] == target:
                 chain = []
-                while name is not None:
-                    chain.append(name)
-                    name = parents[name]
+                while node is not None:
+                    chain.append(node[0])
+                    node = parents[node]
                 return chain[::-1]
-            for callee in self.calls(name) + self.callbacks(name):
-                if callee not in parents:
-                    parents[callee] = name
-                    queue.append(callee)
+            if node[1] is None:
+                continue
+            for nxt in self._successors(node):
+                if nxt not in parents:
+                    parents[nxt] = node
+                    queue.append(nxt)
         return None
+
+    def reachable(self, start):
+        """Names of every function start reaches, itself included."""
+        seen, stack = set(), self._starts([start])
+        while stack:
+            node = stack.pop()
+            if node not in seen:
+                seen.add(node)
+                if node[1] is not None:
+                    stack.extend(self._successors(node))
+        return {name for name, _ in seen} | {start}
 
     def definition(self, name):
         defs = self.functions.get(name, [])
@@ -172,13 +208,18 @@ def declaring_header(src, name):
 
 def plan(src, graph, function):
     """Pick or generate a harness that reaches function. Returns a dict describing it."""
-    best = None
+    # the harness named after the function's file first (format_tar.c -> tar_fuzzer: one that
+    # takes every format reaches it too, but spends little time on it), then the shortest chain
+    defs = graph.functions.get(function) or [{}]
+    target_words = _words(Path(defs[0].get("file", "")).stem)
+    ranked = []
     for path, calls in existing_harnesses(src):
         chain = graph.path(calls, function)
-        if chain and (best is None or len(chain) < len(best["chain"])):
-            best = {"kind": "existing", "file": path, "chain": chain}
-    if best:
-        return best
+        if chain:
+            ranked.append((-len(target_words & _words(Path(path).stem)), len(chain), path, chain))
+    if ranked:
+        _, _, path, chain = min(ranked)
+        return {"kind": "existing", "file": path, "chain": chain}
 
     if function == "main":
         return {"kind": "program", "code": None,
@@ -250,18 +291,61 @@ def seeds(src, harness, out, limit=MAX_SEEDS, given=None):
             if corpus.is_dir() and corpus.name.lower() in words:
                 files += sorted(p for p in corpus.rglob("*") if p.is_file())
     if not files:
-        files = sorted(p for p in src.rglob("*") if p.is_file() and p.suffix
-                       and p.suffix[1:].lower() in words and p.suffix not in SOURCE_SUFFIXES | {".h"})
+        files = sorted(p for p in src.rglob("*") if p.is_file() and _seed_suffix(p) not in SOURCE_SUFFIXES
+                       and _suffix_matches(_seed_suffix(p)[1:].lower(), words))
     copied = 0
-    for i, path in enumerate(f for f in files if 0 < f.stat().st_size <= MAX_SEED_BYTES):
+    for path in (f for f in files if 0 < f.stat().st_size <= MAX_SEED_BYTES):
         if copied >= limit:
             break
-        (out / f"seed{i:03d}{path.suffix}").write_bytes(path.read_bytes())
+        data = path.read_bytes()
+        if path.suffix == ".uu":
+            data = uudecode(data)
+            if not data:
+                continue
+        (out / f"seed{copied:03d}{_seed_suffix(path)}").write_bytes(data)
         copied += 1
     if not copied:
         (out / "seed000").write_bytes(b"\0" * 64)
         copied = 1
     return copied
+
+
+def _words(name):
+    return set(re.findall(r"[a-z0-9]+", re.sub(r"([a-z])([A-Z])", r"\1_\2", name).lower()))
+
+
+def _seed_suffix(path):
+    """The suffix of the file inside: test archives are often uuencoded (x.7z.uu -> .7z)."""
+    return Path(path.stem).suffix if path.suffix == ".uu" else path.suffix
+
+
+def _suffix_matches(suffix, words):
+    """bmp matches bmp; rar matches rar5 and iso matches iso9660; 7z matches 7zip."""
+    if len(suffix) < 2 or suffix == "h":
+        return False
+    suffix = SUFFIX_ALIASES.get(suffix, suffix)
+    words = words | {w[3:] for w in words if w.startswith("lib")}  # libjpeg -> jpeg
+    return any(w == suffix or (w.startswith(suffix) and (w[len(suffix):].isdigit()
+                                                          or any(c.isdigit() for c in suffix)))
+               for w in words)
+
+
+def uudecode(data):
+    """The file inside a uuencoded text (`begin 644 name` ... `end`), or b"" if there is none."""
+    out, inside = bytearray(), False
+    for line in data.splitlines():
+        if not inside:
+            inside = line.startswith(b"begin ")
+        elif line.strip() in (b"end", b"`"):
+            break
+        elif line:
+            try:
+                out += binascii.a2b_uu(line)
+            except binascii.Error:
+                # some encoders pad lines differently: decode the length the line claims
+                n = (line[0] - 32) & 63
+                out += binascii.a2b_uu(line[: 1 + (n + 2) // 3 * 4])[:n]
+    return bytes(out)
 
 
 def _name_words(harness):

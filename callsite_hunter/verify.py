@@ -40,6 +40,17 @@ def call_graph(workspace, commit):
     return harness.CallGraph.load(path)
 
 
+def written_harness(written, function, graph):
+    """A hand-written harness takes over from a generated one: the one named after the function,
+    else the first that reaches it, so one harness can serve many findings. Returns it and the
+    chain of calls, or (None, None)."""
+    for own in sorted(written, key=lambda p: (p.stem != function, p.name)):
+        chain = graph.path(harness.harness_calls(own) or [], function)
+        if chain or own.stem == function:
+            return own, chain or []
+    return None, None
+
+
 def prepare(workspace, selected=None):
     """Plan harnesses and put probes in a fresh copy of the source. Returns the targets."""
     scan, out = workspace.scan_dir, workspace.verify_dir
@@ -52,6 +63,7 @@ def prepare(workspace, selected=None):
     shutil.copytree(scan / "src", out / "src", symlinks=True)
     (out / "harnesses").mkdir(parents=True, exist_ok=True)
 
+    written = [p for p in (out / "harnesses").glob("*.c") if not p.name.startswith(("todo_", "csh_"))]
     targets, by_file = [], defaultdict(list)
     for number, finding in enumerate(findings, 1):
         if selected and number not in selected:
@@ -74,12 +86,10 @@ def prepare(workspace, selected=None):
                 todo.write_text(plan["code"])
                 target["todo"] = str(todo.relative_to(out))
             target["note"] = plan.get("note", f"write a harness: {todo.relative_to(out)}")
-        # a hand-written harness, once it exists, takes over
-        own = out / "harnesses" / f"{finding['function']}.c"
-        if own.exists():
-            target.update(plan="hand-written", harness=f"own_{finding['function']}",
-                          harness_source=str(own.relative_to(out)),
-                          chain=graph.path(harness.harness_calls(own) or [], finding["function"]) or [])
+        own, chain = written_harness(written, finding["function"], graph)
+        if own:
+            target.update(plan="hand-written", harness=f"own_{own.stem}",
+                          harness_source=str(own.relative_to(out)), chain=chain)
         targets.append(target)
         if target.get("harness"):
             pattern = patterns[finding["patterns"][0]]

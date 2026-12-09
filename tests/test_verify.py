@@ -1,6 +1,7 @@
 """Stage 5 pieces that run without Docker: probes (compiled with the host's C compiler and run),
 harness planning on a small call graph, and reading replay logs."""
 
+import binascii
 import os
 import shutil
 import subprocess
@@ -8,7 +9,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from callsite_hunter import fuzz, harness, probe
+from callsite_hunter import fuzz, harness, probe, verify
 
 CC = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
 
@@ -145,6 +146,37 @@ class HarnessTest(unittest.TestCase):
         plan = harness.plan(self.src, self.graph, "read_info")
         self.assertEqual((plan["kind"], plan["file"]), ("existing", "fuzz/fuzz_img.c"))
 
+    def test_harness_named_after_the_file_wins(self):
+        (self.src / "fuzz").mkdir()
+        entry = "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n)\n{ %s; return 0; }\n"
+        (self.src / "fuzz" / "all_fuzzer.c").write_text(entry % "load_ptr((int)n, (void *)d)")
+        (self.src / "fuzz" / "img_fuzzer.c").write_text(entry % "load_ptr((int)n, (void *)d)")
+        plan = harness.plan(self.src, self.graph, "read_info")
+        self.assertEqual(plan["file"], "fuzz/img_fuzzer.c")
+
+    def test_static_functions_resolve_to_their_own_file(self):
+        graph = harness.CallGraph([
+            {"name": "decode", "file": "d.c", "calls": ["process"]},
+            {"name": "process", "file": "c.c", "calls": ["compress_only"]},
+            {"name": "process", "file": "d.c", "calls": ["decode_only"]},
+            {"name": "compress_only", "file": "c.c", "calls": []},
+            {"name": "decode_only", "file": "d.c", "calls": ["undefined_helper"]},
+        ])
+        self.assertIsNone(graph.path(["decode"], "compress_only"))
+        self.assertEqual(graph.path(["decode"], "undefined_helper"),
+                         ["decode", "process", "decode_only", "undefined_helper"])
+        self.assertNotIn("compress_only", graph.reachable("decode"))
+
+    def test_static_functions_of_other_files_and_main_are_not_reached(self):
+        graph = harness.CallGraph([
+            {"name": "load", "file": "src/reader.c", "calls": [], "refs": ["color", "main"]},
+            {"name": "color", "file": "examples/demo.c", "static": True, "calls": ["demo_only"]},
+            {"name": "main", "file": "tools/convert.c", "calls": ["tool_only"]},
+        ])
+        self.assertEqual(graph.reachable("load"), {"load", "color"})  # color: defined nowhere it sees
+        self.assertIsNone(graph.path(["load"], "demo_only"))
+        self.assertIsNone(graph.path(["load"], "tool_only"))
+
     def test_no_buffer_entry_gives_a_skeleton(self):
         plan = harness.plan(self.src, self.graph, "smart_crop")
         self.assertEqual((plan["kind"], plan["entries"]), ("needed", ["smart_crop", "crop"]))
@@ -161,6 +193,19 @@ class HarnessTest(unittest.TestCase):
         self.assertIsNone(harness.buffer_call("int(void*,int)", ["im", "width"]))
 
 
+    def test_uuencoded_test_files_are_seeds(self):
+        text = b"begin 644 t.rar\n" + binascii.b2a_uu(b"Rar!\x1a\x07\x01\x00") + b"`\nend\n"
+        (self.src / "lib" / "t.rar.uu").write_bytes(text)
+        (self.src / "lib" / "t.txt").write_bytes(b"not a seed")
+        n = harness.seeds(self.src, {"name": "x", "chain": ["read_format_rar5"]}, self.src / "out")
+        self.assertEqual((n, [p.read_bytes() for p in (self.src / "out").iterdir()]),
+                         (1, [b"Rar!\x1a\x07\x01\x00"]))
+
+    def test_seed_suffixes(self):
+        words = {"iso9660", "rar5", "7zip", "read", "png", "libjpeg"}
+        self.assertEqual([s for s in ("iso", "rar", "7z", "re", "png", "zip", "h", "jpg") if
+                          harness._suffix_matches(s, words)], ["iso", "rar", "7z", "png", "jpg"])
+
     def test_seeds_given_with_a_hand_written_harness(self):
         given = self.src / "given"
         given.mkdir()
@@ -168,6 +213,17 @@ class HarnessTest(unittest.TestCase):
         (self.src / "lib" / "sample.img").write_bytes(b"IMG")
         n = harness.seeds(self.src, {"name": "load_img"}, self.src / "out", given=given)
         self.assertEqual((n, [p.read_bytes() for p in (self.src / "out").iterdir()]), (1, [b"\xff\x4f"]))
+
+
+    def test_one_hand_written_harness_serves_many_findings(self):
+        entry = "int LLVMFuzzerTestOneInput(const unsigned char *d, unsigned long n)\n{ %s; return 0; }\n"
+        (self.src / "all.c").write_text(entry % "load_ptr((int)n, (void *)d)")
+        (self.src / "crop.c").write_text(entry % "crop(0, (int)n)")
+        written = [self.src / "all.c", self.src / "crop.c"]
+        own, chain = verify.written_harness(written, "read_info", self.graph)
+        self.assertEqual((own.name, chain), ("all.c", ["load_ptr", "load_ctx", "read_info"]))
+        self.assertEqual(verify.written_harness(written, "smart_crop", self.graph)[0].name, "crop.c")
+        self.assertEqual(verify.written_harness(written, "unknown", self.graph), (None, None))
 
 
 class JudgeTest(unittest.TestCase):
@@ -201,17 +257,21 @@ class ReplayTest(unittest.TestCase):
             "    #1 0x5556 in parse_chunk /work/src/lib/decoder.c:812:5\n"
             "    #2 0x5557 in LLVMFuzzerTestOneInput /work/src/tests/f.c:6:3\n"
             "out/h/main/crashes/id:000001\n")
+        (folder / "3.log").write_text("==9==ERROR: AddressSanitizer: out of memory: allocator is trying\n"
+                                      "out/h/main/queue/id:000003\n")
         (folder / "10.log").write_text("/work/src/a.c:5:7: runtime error: signed integer overflow\n"
                                        "out/h/main/queue/id:000002\n")
         records = fuzz.read_replay(out, "h")
         shutil.rmtree(out)
-        self.assertEqual([r["input"][-9:] for r in records], ["id:000000", "id:000001", "id:000002"])
+        self.assertEqual([r["input"][-9:] for r in records], ["id:000000", "id:000001", "id:000003",
+                                                                  "id:000002"])
         self.assertEqual((records[0]["reach"], records[0]["hit"], records[0]["error"]), ({1}, set(), None))
         error = records[1]["error"]
         self.assertEqual(error["kind"], "AddressSanitizer: heap-buffer-overflow")
         self.assertEqual(error["frames"][0], ("parse_chunk", "/work/src/lib/decoder.c:812:5"))
         self.assertEqual(error["after_hits"], [1])
-        self.assertEqual(records[2]["error"]["kind"], "UBSan: signed integer overflow")
+        self.assertEqual(records[2]["error"]["kind"], "AddressSanitizer: out of memory")
+        self.assertEqual(records[3]["error"]["kind"], "UBSan: signed integer overflow")
 
 
 if __name__ == "__main__":

@@ -55,7 +55,15 @@ def exportCallGraph(outFile: String) = {
   val out = new PrintWriter(outFile, "UTF-8")
   val methods = cpg.method.isExternal(false).filterNot(_.name.startsWith("<")).l
   val defined = methods.map(_.name).toSet
-  def refsOf(m: Method) = (m.ast.isIdentifier.name.l ++ m.ast.isMethodRef.methodFullName.l).filter(defined.contains)
+  // a name used as a value, not a local or parameter (`refOut`), and in C++ not a class member:
+  // `data` in `return data;` inside a C++ method is the member, not the function `data()`
+  val members = cpg.member.name.toSet
+  val cxx = """.*\.(cc|cpp|cxx|hh|hpp|hxx)$"""
+  def refsOf(m: Method) = {
+    val ids = m.ast.isIdentifier.filter(_.refOut.isEmpty).name.l
+      .filterNot(n => m.filename.matches(cxx) && members.contains(n))
+    (ids ++ m.ast.isMethodRef.methodFullName.l).filter(defined.contains)
+  }
   // tables of function pointers in global initializers (`Modules[] = {{"AAI", RegisterAAIImage}}`)
   // belong to no function: count them for every function of the same file, which reads them
   val globalRefs = cpg.method.nameExact("<global>").l.groupBy(_.filename)
@@ -66,6 +74,9 @@ def exportCallGraph(outFile: String) = {
     val callees = m.call.map(callName).filterNot(_.startsWith("<operator")).dedup.l.sorted
     out.print(s"{\"name\":${esc(m.name)},\"file\":${esc(m.filename)},\"line\":${m.lineNumber.getOrElse(0)},")
     out.print(s"\"line_end\":${m.lineNumberEnd.getOrElse(0)},\"signature\":${esc(m.signature)},")
+    // static functions are visible in their own file only
+    val static = m.modifier.modifierType.l.contains("STATIC") || m.code.trim.startsWith("static ")
+    out.print(s"\"static\":$static,")
     out.print(callees.map(esc).mkString("\"calls\":[", ",", "],"))
     // functions whose address it takes (`entry->decoder = ReadXImage;`): callbacks it registers
     val refs = (refsOf(m) ++ globalRefs.getOrElse(m.filename, Nil)).filterNot(_ == m.name).distinct.sorted
@@ -117,6 +128,9 @@ def exportCallGraph(outFile: String) = {
       s"{\"name\":${esc(p.name)},\"type\":${esc(p.typeFullName)},\"index\":${p.index}}")
     out.print(s"{\"name\":${esc(m.name)},\"file\":${esc(m.filename)},\"line\":${m.lineNumber.getOrElse(0)},")
     out.print(s"\"line_end\":${m.lineNumberEnd.getOrElse(0)},\"signature\":${esc(m.signature)},")
+    // static functions are visible in their own file only
+    val static = m.modifier.modifierType.l.contains("STATIC") || m.code.trim.startsWith("static ")
+    out.print(s"\"static\":$static,")
     out.print(s"\"entry\":${m.id},\"exit\":${m.methodReturn.id},")
     out.print(params.mkString("\"parameters\":[", ",", "],"))
     out.print(nodes.map(nodeJson).mkString("\"nodes\":[", ",", "],"))

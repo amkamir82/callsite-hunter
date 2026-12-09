@@ -198,13 +198,8 @@ def exposed_functions(src, graph):
             entries.add(name)
     reached = {}
     for entry in sorted(entries):
-        stack = [entry]
-        while stack:
-            name = stack.pop()
-            if name in reached:
-                continue
-            reached[name] = entry
-            stack.extend(graph.calls(name) + graph.callbacks(name))
+        for name in graph.reachable(entry):
+            reached.setdefault(name, entry)
     return reached
 
 
