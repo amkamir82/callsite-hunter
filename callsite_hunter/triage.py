@@ -204,7 +204,7 @@ def exposed_functions(src, graph):
             if name in reached:
                 continue
             reached[name] = entry
-            stack.extend(graph.calls(name))
+            stack.extend(graph.calls(name) + graph.callbacks(name))
     return reached
 
 

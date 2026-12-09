@@ -54,13 +54,22 @@ def nodeJson(n: StoredNode): String = {
 def exportCallGraph(outFile: String) = {
   val out = new PrintWriter(outFile, "UTF-8")
   val methods = cpg.method.isExternal(false).filterNot(_.name.startsWith("<")).l
+  val defined = methods.map(_.name).toSet
+  def refsOf(m: Method) = (m.ast.isIdentifier.name.l ++ m.ast.isMethodRef.methodFullName.l).filter(defined.contains)
+  // tables of function pointers in global initializers (`Modules[] = {{"AAI", RegisterAAIImage}}`)
+  // belong to no function: count them for every function of the same file, which reads them
+  val globalRefs = cpg.method.nameExact("<global>").l.groupBy(_.filename)
+    .map { case (file, ms) => file -> ms.flatMap(refsOf).distinct }
   out.print("{\"functions\":[")
   methods.zipWithIndex.foreach { case (m, i) =>
     if (i > 0) out.print(",")
     val callees = m.call.map(callName).filterNot(_.startsWith("<operator")).dedup.l.sorted
     out.print(s"{\"name\":${esc(m.name)},\"file\":${esc(m.filename)},\"line\":${m.lineNumber.getOrElse(0)},")
     out.print(s"\"line_end\":${m.lineNumberEnd.getOrElse(0)},\"signature\":${esc(m.signature)},")
-    out.print(callees.map(esc).mkString("\"calls\":[", ",", "]"))
+    out.print(callees.map(esc).mkString("\"calls\":[", ",", "],"))
+    // functions whose address it takes (`entry->decoder = ReadXImage;`): callbacks it registers
+    val refs = (refsOf(m) ++ globalRefs.getOrElse(m.filename, Nil)).filterNot(_ == m.name).distinct.sorted
+    out.print(refs.map(esc).mkString("\"refs\":[", ",", "]"))
     out.print("}")
   }
   out.print("]}")

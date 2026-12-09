@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from callsite_hunter import triage
+from callsite_hunter import harness, triage
 
 SOURCE = """\
 static int read_info(void *in, struct info *info)
@@ -37,6 +37,23 @@ class TriageTest(unittest.TestCase):
 
     def tearDown(self):
         shutil.rmtree(self.src, ignore_errors=True)
+
+    def test_registered_callbacks_are_exposed(self):
+        # a format reader reached only through a function pointer set at registration
+        (self.src / "reader.c").write_text(
+            "int read_open_memory(const void *data, size_t size) { return dispatch(); }\n"
+            "void support_format(void) { table.read = read_header; }\n"
+            "static int read_header(void) { return parse(); }\n")
+        graph = harness.CallGraph([
+            {"name": "read_open_memory", "file": "reader.c", "line": 1,
+             "signature": "int(const void*,size_t)",
+             "calls": ["dispatch", "support_format"]},
+            {"name": "support_format", "file": "reader.c", "line": 2, "signature": "void()", "calls": [],
+             "refs": ["read_header"]},
+            {"name": "read_header", "file": "reader.c", "line": 3, "signature": "int()", "calls": ["parse"]},
+        ])
+        exposed = triage.exposed_functions(self.src, graph)
+        self.assertEqual(exposed.get("parse"), "read_open_memory")
 
     def test_filled_buffer_never_used(self):
         impact = triage.call_impact(self.src, {"file": "lib.c", "line": 7, "callee": "read_block"})

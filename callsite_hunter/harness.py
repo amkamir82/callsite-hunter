@@ -38,6 +38,12 @@ class CallGraph:
     def calls(self, name):
         return sorted({c for f in self.functions.get(name, []) for c in f["calls"]})
 
+    def callbacks(self, name):
+        """Functions whose address name takes, as in `entry->decoder = ReadXImage;`. Libraries
+        dispatch input to them through pointers (format readers, codec tables), so they run
+        whenever the function that registered them did."""
+        return sorted({c for f in self.functions.get(name, []) for c in f.get("refs", [])})
+
     def path(self, starts, target):
         """Shortest call chain from one of the start functions to target, or None."""
         parents, queue = {s: None for s in starts}, deque(starts)
@@ -80,7 +86,10 @@ def harness_calls(path):
     for node in csyntax.walk(csyntax.parse(code)):
         if node.type == "function_definition" and FUZZ_ENTRY in csyntax.text(
                 node.child_by_field_name("declarator")):
-            return sorted({csyntax.callee(c) for c in csyntax.calls(node)} - {None})
+            # C++ harnesses call methods: `image.read(blob)` and `Magick::read` are `read`
+            names = {re.split(r"\.|->|::", csyntax.callee(c))[-1] for c in csyntax.calls(node)
+                     if csyntax.callee(c)}
+            return sorted(n for n in names if n)
     return None
 
 
