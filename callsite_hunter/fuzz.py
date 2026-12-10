@@ -22,8 +22,8 @@ DOCKERFILE = Path(__file__).with_name("fuzz") / "Dockerfile"
 IMAGE = "callsite-hunter-fuzz"
 # System libraries a project may use; only those installed are linked, and --as-needed drops
 # the ones it doesn't use.
-LIBS = ("$(for l in z png jpeg freetype fontconfig webp sharpyuv tiff lzma bz2 zstd lz4 xml2 crypto "
-        "m pthread stdc++; do "
+LIBS = ("$(for l in z png jpeg freetype fontconfig webp webpmux webpdemux sharpyuv tiff lzma bz2 "
+        "zstd lz4 xml2 crypto m pthread stdc++; do "
         "echo 'int main(void){return 0;}' | clang -x c - -l$l -o /dev/null 2>/dev/null "
         "&& printf -- '-l%s ' $l; done)")
 
