@@ -159,19 +159,36 @@ def instrument(path, sites):
 
 def _visible(call, expression):
     """Whether every name in expression can be used at the call: the enclosing function uses
-    it, the file declares it before the function, or it is a constant macro (UPPER_CASE)."""
+    it, a file-scope declaration before the function declares it, or it is a constant macro
+    (UPPER_CASE). Parameter names of prototypes and other functions' locals do not count."""
     function = call
     while function.parent is not None and function.type != "function_definition":
         function = function.parent
     body = csyntax.text(function)
-    # file-scope declarations and macros before it, not other functions' locals
-    before = " ".join(csyntax.text(n) for n in (function.parent.children if function.parent else [])
-                      if n.end_byte <= function.start_byte and n.type != "function_definition")
+    declared = set()
+    for node in function.parent.children if function.parent is not None else []:
+        if node.end_byte <= function.start_byte and node.type != "function_definition":
+            declared |= _declared_names(node)
     for name in set(re.findall(r"\b[A-Za-z_]\w*\b", expression)):
-        word = re.compile(rf"\b{re.escape(name)}\b")
-        if not (name.isupper() or word.search(body) or word.search(before)):
+        if not (name.isupper() or name in declared or re.search(rf"\b{re.escape(name)}\b", body)):
             return False
     return True
+
+
+def _declared_names(node):
+    """Names a file-scope node declares: variables, functions, macros (not parameters)."""
+    if node.type in ("preproc_def", "preproc_function_def"):
+        name = node.child_by_field_name("name")
+        return {csyntax.text(name)} if name is not None else set()
+    if node.type.startswith("preproc_"):  # #if blocks: what they declare inside
+        return {n for child in node.children for n in _declared_names(child)}
+    names = set()
+    for declarator in node.children_by_field_name("declarator"):
+        while declarator is not None and declarator.type != "identifier":
+            declarator = declarator.child_by_field_name("declarator")
+        if declarator is not None:
+            names.add(csyntax.text(declarator))
+    return names
 
 
 def _wrap_call(call, pid, condition):

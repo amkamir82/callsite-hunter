@@ -122,9 +122,9 @@ class FindCallTest(unittest.TestCase):
 
 class VisibleTest(unittest.TestCase):
     def test_names_of_the_fixed_function_are_not_used_elsewhere(self):
-        code = ("static int limit;\nint g(int length)\n{\n  return length;\n}\n"
+        code = ("static int limit;\nstatic int h(int length);\nint g(int length)\n{\n  return length;\n}\n"
                 "int f(int n)\n{\n  return get(n);\n}\n")
-        call = probe.find_call(csyntax.parse(code), 8, "get", "")
+        call = probe.find_call(csyntax.parse(code), 9, "get", "")
         self.assertTrue(probe._visible(call, "n + limit + MAX_SIZE"))
         self.assertFalse(probe._visible(call, "length"))
         pattern = {"check": {"operator": ">", "compared_to": {"kind": "expression", "text": "length"}}}
