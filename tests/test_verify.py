@@ -114,6 +114,21 @@ class FindCallTest(unittest.TestCase):
         call = probe.find_call(csyntax.parse(code), 4, "alloc_sarray", "")
         self.assertEqual(csyntax.callee_name(call), "alloc_sarray")
 
+    def test_call_through_a_pointer_with_a_cast(self):
+        code = "void f(struct c *p)\n{\n  buf = (ROWS)(*p->mem->alloc_sarray)\n    (p, 1, 2);\n}\n"
+        call = probe.find_call(csyntax.parse(code), 3, "alloc_sarray", "")
+        self.assertEqual(csyntax.callee_name(call), "alloc_sarray")
+
+
+class VisibleTest(unittest.TestCase):
+    def test_names_of_the_fixed_function_are_not_used_elsewhere(self):
+        code = ("static int limit;\nint f(int n)\n{\n  return get(n);\n}\n")
+        call = probe.find_call(csyntax.parse(code), 4, "get", "")
+        self.assertTrue(probe._visible(call, "n + limit + MAX_SIZE"))
+        self.assertFalse(probe._visible(call, "length"))
+        pattern = {"check": {"operator": ">", "compared_to": {"kind": "expression", "text": "length"}}}
+        self.assertEqual(probe.return_probe(call, pattern, {}, 1)[1], None)
+
 
 class HarnessTest(unittest.TestCase):
     def setUp(self):

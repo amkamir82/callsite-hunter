@@ -137,12 +137,27 @@ def callee_name(call):
     """The name a call site is matched by: the function, or for a call through a pointer the
     member it is stored in: `(*cinfo->mem->alloc_sarray)(...)` -> alloc_sarray."""
     node = call.child_by_field_name("function")
-    while node is not None and node.type in ("parenthesized_expression", "pointer_expression"):
-        inner = node.named_children[0] if node.named_children else None
-        node = node.child_by_field_name("argument") or inner
+    while node is not None:
+        if node.type in ("parenthesized_expression", "pointer_expression"):
+            inner = node.named_children[0] if node.named_children else None
+            node = node.child_by_field_name("argument") or inner
+        elif _misparsed_cast(node):  # `(T)(*p->f)(...)` with T unknown reads as a call of (T)
+            node = node.child_by_field_name("arguments").named_children[0]
+        else:
+            break
     if node is not None and node.type == "field_expression":
         return text(node.child_by_field_name("field"))
     return callee(call)
+
+
+def _misparsed_cast(node):
+    """`(T)(x)`: a cast to a type the parser does not know looks like calling (T) with x."""
+    if node.type != "call_expression":
+        return False
+    function, args = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+    return (function is not None and function.type == "parenthesized_expression"
+            and len(function.named_children) == 1 and function.named_children[0].type == "identifier"
+            and args is not None and len(args.named_children) == 1)
 
 
 def arguments(call):

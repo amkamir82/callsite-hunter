@@ -63,8 +63,10 @@ def return_probe(call, pattern, site, pid):
             danger = None
         else:
             danger = f"csh_r {op} ({csyntax.text(args[compared['index']])})"
-    else:
+    elif _visible(call, compared["text"]):
         danger = f"csh_r {op} ({compared['text']})"
+    else:  # the fix compared with a variable of its own function, which this one lacks
+        danger = None
     own = _own_check(call, site)
     condition = f"({danger}) && !({own})" if danger and own else danger
     return _wrap_call(call, pid, condition), condition
@@ -74,7 +76,8 @@ def output_probe(call, pattern, pid):
     check = pattern["check"]
     index = check["value"]["index"]
     args = csyntax.argument_nodes(call)
-    if index >= len(args) or check.get("compared_to") is None or not check.get("operator"):
+    if (index >= len(args) or check.get("compared_to") is None or not check.get("operator")
+            or not _visible(call, check["compared_to"]["text"])):
         return _wrap_call(call, pid, None), None
     arg = csyntax.text(args[index]).strip()
     while arg.startswith("(") and ")" in arg and not arg.startswith("(&"):  # (int *)&ch -> &ch
@@ -153,6 +156,22 @@ def instrument(path, sites):
 
 
 # ---------------------------------------------------------------- helpers
+
+def _visible(call, expression):
+    """Whether every name in expression can be used at the call: the enclosing function uses
+    it, the file declares it before the function, or it is a constant macro (UPPER_CASE)."""
+    function = call
+    while function.parent is not None and function.type != "function_definition":
+        function = function.parent
+    body = csyntax.text(function)
+    before = csyntax.text(function.parent)[: function.start_byte - function.parent.start_byte] \
+        if function.parent is not None else ""
+    for name in set(re.findall(r"\b[A-Za-z_]\w*\b", expression)):
+        word = re.compile(rf"\b{re.escape(name)}\b")
+        if not (name.isupper() or word.search(body) or word.search(before)):
+            return False
+    return True
+
 
 def _wrap_call(call, pid, condition):
     c = csyntax.text(call)
