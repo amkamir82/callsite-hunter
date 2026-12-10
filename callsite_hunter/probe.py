@@ -164,13 +164,14 @@ def _visible(call, expression):
     function = call
     while function.parent is not None and function.type != "function_definition":
         function = function.parent
-    body = csyntax.text(function)
+    # identifiers the function itself uses: not words in comments, strings or `s->field` names
+    used = {csyntax.text(n) for n in csyntax.walk(function) if n.type == "identifier"}
     declared = set()
     for node in function.parent.children if function.parent is not None else []:
         if node.end_byte <= function.start_byte and node.type != "function_definition":
             declared |= _declared_names(node)
     for name in set(re.findall(r"\b[A-Za-z_]\w*\b", expression)):
-        if not (name.isupper() or name in declared or re.search(rf"\b{re.escape(name)}\b", body)):
+        if not (name.isupper() or name in declared or name in used):
             return False
     return True
 
