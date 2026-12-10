@@ -164,8 +164,9 @@ def _visible(call, expression):
     while function.parent is not None and function.type != "function_definition":
         function = function.parent
     body = csyntax.text(function)
-    before = csyntax.text(function.parent)[: function.start_byte - function.parent.start_byte] \
-        if function.parent is not None else ""
+    # file-scope declarations and macros before it, not other functions' locals
+    before = " ".join(csyntax.text(n) for n in (function.parent.children if function.parent else [])
+                      if n.end_byte <= function.start_byte and n.type != "function_definition")
     for name in set(re.findall(r"\b[A-Za-z_]\w*\b", expression)):
         word = re.compile(rf"\b{re.escape(name)}\b")
         if not (name.isupper() or word.search(body) or word.search(before)):
