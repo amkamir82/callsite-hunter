@@ -74,7 +74,9 @@ def prepare(workspace, selected=None):
     for number, finding in enumerate(findings, 1):
         if selected and number not in selected:
             continue
-        plan = harness.plan(out / "src", graph, finding["function"], finding["file"])
+        own, chain = written_harness(written, finding["function"], graph, finding["file"])
+        plan = ({"kind": "hand-written", "chain": chain} if own
+                else harness.plan(out / "src", graph, finding["function"], finding["file"]))
         target = {"finding": number, "file": finding["file"], "line": finding["line"],
                   "function": finding["function"], "code": finding["code"],
                   "status": finding["status"], "cves": finding["cves"], "plan": plan["kind"],
@@ -86,13 +88,12 @@ def prepare(workspace, selected=None):
             target["harness"] = f"csh_{plan['entry']}"
             target["harness_source"] = f"harnesses/{target['harness']}.c"
             (out / target["harness_source"]).write_text(plan["code"])
-        else:
+        elif plan["kind"] != "hand-written":
             todo = out / "harnesses" / f"todo_{finding['function']}.c"
             if plan.get("code"):
                 todo.write_text(plan["code"])
                 target["todo"] = str(todo.relative_to(out))
             target["note"] = plan.get("note", f"write a harness: {todo.relative_to(out)}")
-        own, chain = written_harness(written, finding["function"], graph, finding["file"])
         if own:
             target.update(plan="hand-written", harness=f"own_{own.stem}",
                           harness_source=str(own.relative_to(out)), chain=chain)

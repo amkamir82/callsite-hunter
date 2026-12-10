@@ -12,6 +12,7 @@ missed; the replay after fuzzing measures what was really reached.
 """
 
 import binascii
+import functools
 import json
 import re
 from collections import deque
@@ -69,24 +70,62 @@ class CallGraph:
         file, when given: static functions of different files share names), or None."""
         if target in starts:
             return [target]
-        nodes = self._starts(starts)
-        parents, queue = dict.fromkeys(nodes), deque(nodes)
+        parents, first = self._tree(tuple(starts))
+        node = first.get((target, file)) if file is not None else None
+        if node is None:
+            node = first.get((target, None))
+            if file is not None and node is not None and node[1] is not None:
+                # the first definition found is in another file: look for this file's, else
+                # accept a name defined nowhere (a call the graph could not resolve)
+                node = first.get((target, "?undefined"))
+        if node is None:
+            return None
+        chain = []
+        while node is not None:
+            chain.append(node[0])
+            node = parents[node]
+        return chain[::-1]
+
+    def _tree(self, starts):
+        """Breadth-first tree from starts, cached: every finding asks the same few harnesses.
+        Returns parents and, per (name, file) and (name, None), the first node reached."""
+        if not hasattr(self, "_trees"):
+            self._trees = {}
+        if starts not in self._trees:
+            nodes = self._starts(starts)
+            parents, queue, first = dict.fromkeys(nodes), deque(nodes), {}
+            while queue:
+                node = queue.popleft()
+                name, i = node
+                file = self.functions[name][i].get("file") if i is not None else "?undefined"
+                first.setdefault((name, file), node)
+                first.setdefault((name, None), node)
+                if i is None:
+                    continue
+                for nxt in self._successors(node):
+                    if nxt not in parents:
+                        parents[nxt] = node
+                        queue.append(nxt)
+            self._trees[starts] = (parents, first)
+        return self._trees[starts]
+
+    def callers(self, target):
+        """Defined functions that may reach target, with their distance in calls. By name only,
+        so a superset of what path() confirms; for ranking candidates cheaply."""
+        if not hasattr(self, "_reverse"):
+            self._reverse = {}
+            for name, defs in self.functions.items():
+                for d in defs:
+                    for callee in set(d["calls"]) | set(d.get("refs", [])):
+                        self._reverse.setdefault(callee, set()).add(name)
+        distance, queue = {target: 0}, deque([target])
         while queue:
-            node = queue.popleft()
-            if node[0] == target and (file is None or node[1] is None
-                                      or self.functions[target][node[1]].get("file") == file):
-                chain = []
-                while node is not None:
-                    chain.append(node[0])
-                    node = parents[node]
-                return chain[::-1]
-            if node[1] is None:
-                continue
-            for nxt in self._successors(node):
-                if nxt not in parents:
-                    parents[nxt] = node
-                    queue.append(nxt)
-        return None
+            name = queue.popleft()
+            for caller in self._reverse.get(name, ()):
+                if caller not in distance and caller != "main":
+                    distance[caller] = distance[name] + 1
+                    queue.append(caller)
+        return {n: d for n, d in distance.items() if n in self.functions}
 
     def reachable(self, start):
         """Names of every function start reaches, itself included."""
@@ -104,6 +143,13 @@ class CallGraph:
         return defs[0] if defs else None
 
 
+@functools.lru_cache(maxsize=4096)
+def _lines(path):
+    """A source file's lines, read once per run: planning looks at thousands of functions."""
+    return Path(path).read_text(errors="replace").splitlines()
+
+
+@functools.lru_cache(maxsize=8)
 def existing_harnesses(src):
     """Harness files of the project: (path relative to src, functions the harness calls)."""
     found = []
@@ -131,6 +177,7 @@ def _with_included_sources(path, depth=3):
     return code
 
 
+@functools.lru_cache(maxsize=1024)
 def harness_calls(path):
     """Functions the fuzz entry of a harness file calls, or None if it has no fuzz entry."""
     code = _with_included_sources(path)
@@ -188,7 +235,7 @@ def parameter_names(src, definition):
     path = src / definition["file"]
     if not path.is_file():
         return None
-    lines = path.read_text(errors="replace").splitlines()
+    lines = _lines(path)
     text = " ".join(lines[definition["line"] - 1:definition["line"] + 4])
     m = re.search(rf"\b{re.escape(definition['name'])}\s*\(([^)]*)\)", text)
     if not m:
@@ -201,7 +248,7 @@ def is_static(src, definition):
     path = src / definition["file"]
     if not path.is_file():
         return True
-    lines = path.read_text(errors="replace").splitlines()
+    lines = _lines(path)
     start = max(0, definition["line"] - 3)
     head = " ".join(lines[start:definition["line"]])
     head = head.split(definition["name"])[0] if definition["name"] in head else head
@@ -237,13 +284,16 @@ def plan(src, graph, function, file=None):
                 "note": "the call is in a program's main(): fuzz the program itself (not supported yet)"}
 
     candidates = []
-    for name, defs in graph.functions.items():
-        d = defs[0]
+    distance = graph.callers(function)  # one backward search, not one forward search per function
+    for name in sorted(distance, key=lambda n: (distance[n], n)):
+        d = graph.functions[name][0]
         call = buffer_call(d.get("signature", ""))
         if call and is_entry(src, d) and buffer_call(d["signature"], parameter_names(src, d)):
-            chain = graph.path([name], function, file)
+            chain = graph.path([name], function, file)  # exact, with file-local resolution
             if chain:
                 candidates.append((len(chain), name, chain, call))
+                if len(candidates) >= 20:
+                    break
     if candidates:
         _, name, chain, call = min(candidates)
         header = declaring_header(src, name)
@@ -274,13 +324,10 @@ def best_harness(graph, function, harnesses, file=None):
 
 def public_callers(src, graph, function, limit=5):
     """Non-static functions that reach function: where a hand-written harness could start."""
-    found = []
-    for name, defs in graph.functions.items():
-        if is_entry(src, defs[0]):
-            chain = graph.path([name], function)
-            if chain:
-                found.append((len(chain), name))
-    return [name for _, name in sorted(found)[:limit]]
+    distance = graph.callers(function)
+    found = [n for n in sorted(distance, key=lambda n: (distance[n], n))
+             if is_entry(src, graph.functions[n][0])]
+    return found[:limit]
 
 
 def generated_harness(call, header):
