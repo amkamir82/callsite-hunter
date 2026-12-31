@@ -4,7 +4,7 @@ description: Measure what a change to callsite-hunter does to patterns, findings
 ---
 1. **Copy, never touch, the kept results.** Copy the stages you need from the main checkout's
    `work/<project>/` into your run folder and pass it with `--workdir <folder>` (it goes before the
-   subcommand: `callsite-hunter --workdir W scan owner/repo`).
+   subcommand: `python -m callsite_hunter --workdir W scan owner/repo`, run from your worktree).
 2. **Get the baseline from unchanged code** on the same input. Old files in `work/` may come from
    older code, so don't assume they are the baseline.
 3. **Compare rows, not totals.** Key a site by file, line, callee and pattern. List what appeared,
