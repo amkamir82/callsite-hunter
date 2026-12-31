@@ -52,17 +52,23 @@ def load(workspace):
     counts = count_sites(sites)
     targets = _load(workspace.verify_dir / "targets.json", [])
     errors = {t["finding"] for t in targets if t.get("verdict") == "memory-error"}
-    failed = failed_rules(_load(workspace.select_dir / "benchmark.json", {}))
+    failed = failed_rules(_load(workspace.dir / "bench" / "gate.json", []),
+                          _load(workspace.select_dir / "patterns.json", []))
     for number, finding in enumerate(findings, 1):
         finding.update(project=workspace.project.name, finding=number, error_seen=number in errors)
         measure(finding, counts, failed)
     return findings, set_aside(sites, workspace.project.name)
 
 
-def failed_rules(benchmark):
-    """Rules that don't pass their own fix. benchmark.json: {pattern id: {"passes": bool, ...}};
-    a rule that is missing, or has passes: null, was not tested and is not held back."""
-    return {pattern for pattern, result in benchmark.items() if result.get("passes") is False}
+def failed_rules(gate, patterns):
+    """Rules the benchmark showed to fail on their own fix (rows of its gate.json). A rule it
+    could not test, or that was learned differently since, is not held back."""
+    def problem(rule):
+        return rule.get("cve"), rule.get("type"), rule.get("callee")
+
+    current = {p["id"]: problem(p) for p in patterns}
+    return {row["rule"] for row in gate if row["pass"] is False and current.get(row["rule"]) == problem(row)
+            and not row.get("reason", "").startswith("site not found")}
 
 
 def count_sites(sites):

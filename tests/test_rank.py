@@ -37,8 +37,16 @@ class ScoreTest(unittest.TestCase):
         f = self.measured(both, {"P#2"})
         self.assertEqual((f["follow"], f["rule_failed"]), (1, False))
         self.assertTrue(self.measured(both, {"P#1", "P#2"})["rule_failed"])
-        self.assertEqual(rank.failed_rules({"P#1": {"passes": False}, "P#2": {"passes": None}, "P#3": {}}),
-                         {"P#1"})
+
+    def test_rules_the_benchmark_failed(self):
+        def row(rule, ok, reason, callee="get"):
+            return {"rule": rule, "cve": "P", "type": "I", "callee": callee, "pass": ok, "reason": reason}
+
+        gate = [row("P#1", False, "ok before: guarded"), row("P#2", True, "pass"),
+                row("P#3", False, "site not found before: not-in-graph"),
+                row("P#4", False, "ok before: guarded", "put")]  # number 4 is another rule by now
+        patterns = [{"id": f"P#{n}", "cve": "P", "type": "I", "callee": "get"} for n in range(1, 6)]
+        self.assertEqual(rank.failed_rules(gate, patterns), {"P#1"})
 
     def test_insufficient_checks_among_the_other_calls(self):
         # for a call without any check, a caller with a doubtful check still shows that one is usual
