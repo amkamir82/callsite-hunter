@@ -213,6 +213,12 @@ class CheckedBeforeTest(unittest.TestCase):
         [p] = fix(pre, post).type_one()
         self.assertEqual((p["callee"], p["check"]["variable"]), ("ReadLong", "n"))
 
+    def test_output_of_a_call_whose_result_was_checked(self):
+        # CVE-2020-9308 (libarchive)
+        pre = "if (!read_number(a, &n)) return 0;\nuse(n);"
+        [p] = fix(pre, pre.replace("use(n)", "if (n == 0) return 0;\nuse(n)")).type_one()
+        self.assertEqual(p["check"]["value"], {"kind": "output", "index": 1})
+
     def test_rewritten_check(self):
         pre = "p = make(n);\nif (!p) return 0;\nuse(p);"
         self.assertEqual(fix(pre, pre.replace("!p", "p == NULL")).patterns(), [])
@@ -358,6 +364,7 @@ class SizeTest(unittest.TestCase):
                           ("p = alloc(n);", "p = alloc((size_t) n);"),      # style
                           ("p = alloc(n, 4 * m);", "p = alloc(n * m, 4);"),  # the same product
                           ("char *p;\nread_it(p, 4);", "char *p;\nread_it(p + 1, 4);"),  # a pointer
+                          ("n = 255;\np = alloc(n);", "n = 256;\np = alloc(n);"),
                           # a new name for the same value
                           ("write_it(p, 9 - left);", "int n = 0;\nn = 9 - left;\nwrite_it(p, n);"),
                           ("n += 2 * a;\np = alloc(n);", "q = 2 * a;\nn += q;\np = alloc(n);"),

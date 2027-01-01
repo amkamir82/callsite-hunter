@@ -193,7 +193,9 @@ class FunctionFix:
                 found.append(_resized_pattern(call, [(i, now, cs.operands(was), rule, ())
                                                      for i, was, now, rule in changed]))
         changed = [(now, self._resize(was.value, now.value), was.value)
-                   for was, now in self._changed_assignments()]
+                   for was, now in self._changed_assignments()
+                   # `size = 255;` -> `size = 256;` doesn't say what the size has to hold
+                   if not (cs.is_literal(was.value) and cs.is_literal(now.value))]
         for now, rule, was in [*changed, *((now, rule, now.value) for now, rule in self._added_to())]:
             if not rule:
                 continue
@@ -263,7 +265,7 @@ class FunctionFix:
         checked = self.post.checked_value(atom)
         if checked is None or _is_parsing(atom):
             return None
-        call, _, _, operator, other = checked
+        call, value, _, operator, other = checked
         old, name = self.before.get(call.start_byte), cs.callee_name(call)
         if old is None or cs.is_arithmetic(name) or cs.is_measure(name) or cs.is_release(name) \
                 or cs.is_comparison(name):
@@ -278,7 +280,7 @@ class FunctionFix:
             return None  # `if (tmp == image)` asks which one it is, not whether the call worked
         if self._is_cleanup(check, atom):
             return None
-        return None if self._checked_before(old, atom, operator, other) else checked
+        return None if self._checked_before(old, value, atom, operator, other) else checked
 
     def _is_cleanup(self, check, atom):
         """`if (p != NULL) p = release(p);`, added by the fix, plugs a leak. It doesn't say that
@@ -299,11 +301,12 @@ class FunctionFix:
         node = cs.strip(node)
         return node.type == "identifier" and not self.post.is_constant(cs.text(node))
 
-    def _checked_before(self, old_call, new_atom, operator, other):
-        """Did the old code already test the value of this very call the same way, at this point?"""
+    def _checked_before(self, old_call, value, new_atom, operator, other):
+        """Did the old code already test this value of this very call the same way, at this point?
+        Its return value and what it writes through an argument are different values."""
         for atom, _, _ in self.pre.tests:
             checked = self.pre.checked_value(atom)
-            if checked is None or checked[0] != old_call or \
+            if checked is None or checked[:2] != (old_call, value) or \
                     self.kept_tests.get(atom.node.start_byte, 0) > new_atom.node.start_byte:
                 continue
             if _test_key(*checked[3:]) == _test_key(operator, other):
