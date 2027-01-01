@@ -21,6 +21,7 @@ IDENTIFIER, LITERAL, FIELD_IDENTIFIER, CONTROL_STRUCTURE, RETURN, BLOCK, METHOD,
 import json
 import re
 
+UNKNOWN_MACRO = "<unknown> "
 ASSIGNMENT = "<operator>.assignment"
 UNKNOWN_ASSIGNMENT = "<operator>.assignmentUnknown"  # ours: writes something we can't see
 ADDRESS_OF = "<operator>.addressOf"
@@ -96,7 +97,11 @@ class Method:
         self.parameters = data.get("parameters", [])
         self.entry, self.exit = data["entry"], data["exit"]
         self.nodes = {n["id"]: n for n in data["nodes"]}
+        for n in data["nodes"]:  # a macro from a header Joern has not seen: "<unknown> NULL"
+            if (n.get("code") or "").startswith(UNKNOWN_MACRO):
+                n["code"] = n["code"][len(UNKNOWN_MACRO):]
         self._macro_arguments = {}
+        self.entry_ranges = {}  # parameter -> range, if all callers are known (values.CallerRanges)
         self.children, self.parent = {}, {}
         for parent, child in data.get("ast", []):
             self.children.setdefault(parent, []).append(child)

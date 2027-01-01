@@ -83,6 +83,131 @@ def argument_requirements(pattern, critical, constants=None):
     return found
 
 
+class SizeFix:
+    """A fix that corrects how a size is computed: `3 * n` -> `4 * n`. Another call makes the same
+    mistake only if it computes its size the old way, with other variables at most. An old size
+    that is just a variable, or a count times a sizeof, looks like most sizes there are; then the
+    fix must fit the other function word for word."""
+
+    def __init__(self, guard):
+        self.old, self.new = (_expression(guard.get(k) or "") for k in ("replaces", "condition"))
+        self.added = _variables(self.new) - _variables(self.old)
+        self.telling = _is_telling(self.old)
+        self.computed = bool(_variables(self.old)) and bool(cs.ARITHMETIC & set(cs.arg_shape(self.old)))
+        self.fixed_number = not _variables(self.old) and not _variables(self.new) \
+            and "sizeof" not in cs.text(self.old)
+
+    def compare(self, code, names):
+        """"old" or "new": which version of the size this code has, None for neither. names are the
+        variables and fields of the function it is in."""
+        here = _expression(code)
+        if here is None or self.old is None or self.new is None:
+            return None
+        if self.telling:
+            for version, wanted in (("new", self.new), ("old", self.old)):
+                if _skeleton(here) == _skeleton(wanted):
+                    return version
+            return None
+        if _skeleton(here, rename=False) == _skeleton(self.new, rename=False):
+            return "new"
+        if _skeleton(here, rename=False) == _skeleton(self.old, rename=False) and (
+                self.fixed_number or self.computed and not self.added
+                or self.added and self.added <= names):
+            return "old"
+        return None
+
+
+def size_fix(pattern):
+    guard = pattern.get("guard") or {}
+    return SizeFix(guard) if guard.get("kind") == "size" and guard.get("replaces") else None
+
+
+@lru_cache(maxsize=4096)
+def _expression(text):
+    root = cs.parse("void f(void) { x = " + text + "; }")
+    node = next((n for n in cs.walk(root) if n.type == "assignment_expression"), None)
+    return None if node is None or root.has_error else node.child_by_field_name("right")
+
+
+PLACES = ("identifier", "field_expression", "subscript_expression", "pointer_expression")
+
+
+def _is_variable(node):
+    return node.type in PLACES and not re.fullmatch(r"_*[A-Z][A-Z0-9_]*", cs.text(node)) \
+        and not is_name_of_limit(cs.text(node))
+
+
+def _variables(node):
+    """The variables of an expression; function names and what is inside sizeof don't count."""
+    node = _bare(node)
+    if node is None or node.type == "sizeof_expression":
+        return set()
+    if _is_variable(node):
+        return {cs.norm(cs.text(node))}
+    children = cs.argument_nodes(node) if node.type == "call_expression" else node.named_children
+    return {name for child in children for name in _variables(child)}
+
+
+def _is_telling(node):
+    """Does the expression have a number or a call that sets it apart from other sizes? The 1 of
+    `n + 1` doesn't."""
+    if node is None or not _variables(node):
+        return False
+    return any(n.type == "number_literal" and number(cs.text(n)) != 1
+               or n.type == "call_expression" and not cs.is_cast_call(n)
+               or n.type == "identifier" and is_name_of_limit(cs.text(n))
+               for n in cs.walk(node) if not _inside_sizeof(n))
+
+
+def _inside_sizeof(node):
+    while node is not None:
+        if node.type == "sizeof_expression":
+            return True
+        node = node.parent
+    return False
+
+
+def _skeleton(node, rename=True):
+    """The expression as text without casts, in a fixed order, with its variables numbered."""
+    def shape(node, name):
+        node = _bare(node)
+        if node is None:
+            return "?"
+        if node.type == "sizeof_expression":
+            return "sizeof" if rename else cs.norm(cs.text(node))
+        if _is_variable(node):
+            return name(cs.norm(cs.text(node)))
+        if node.type == "number_literal":
+            value = number(cs.text(node))
+            return cs.text(node) if value is None else str(value)
+        if node.type == "call_expression":
+            return f"{cs.callee_name(node)}({','.join(shape(a, name) for a in cs.argument_nodes(node))})"
+        if node.type == "binary_expression":
+            op = _operator(node)
+            parts = [shape(p, name) for p in _terms_of(node, op)]
+            return "(" + op.join(sorted(parts) if op in ("*", "+") else parts) + ")"
+        return cs.norm(cs.text(node))
+
+    return shape(node, (lambda text: "$") if rename else (lambda text: text))
+
+
+def _terms_of(node, op):
+    sides = [_bare(node.child_by_field_name(s)) for s in ("left", "right")]
+    if op not in ("*", "+"):
+        return sides
+    return [t for side in sides
+            for t in (_terms_of(side, op) if side is not None and _operator(side) == op else [side])]
+
+
+def is_local_limit(pattern, critical, constants=None):
+    """Is the rule a clamp (`if (n > room) n = room;`) at a limit that only the fixed function
+    has? What it teaches elsewhere is that the value needs some limit."""
+    if (pattern.get("guard") or {}).get("kind") != "clamp":
+        return False
+    return all(r.number is None and not r.names and not is_name_of_limit(r.text)
+               for r in argument_requirements(pattern, critical, constants))
+
+
 def same_check(pattern, critical, condition):
     """Does this condition contain the fix's own test of the argument, word for word? Sites near
     the fixed one often have it, also when it is too complex for a list of comparisons."""
@@ -212,6 +337,15 @@ def result_requirement(pattern, constants=None):
         return Requirement("argument", op, index=bound["index"], text=bound.get("text") or "")
     text = bound.get("text") or ""
     return Requirement("value", op, number(text, constants), text)
+
+
+def is_own_limit(requirement):
+    """Does the fix limit this one value (`colors > size_of(f)`, `offset < 712`), rather than test
+    the result for an error (`== NULL`, `< 0`, `!= count`)? The callee is then a plain reader, and
+    its other results have other limits, or need none."""
+    return (requirement is not None and requirement.kind == "value"
+            and requirement.operator in ("<", "<=", ">", ">=")
+            and (requirement.number is None or abs(requirement.number) > 1))
 
 
 def _failure_operator(check, op, bound, constants):

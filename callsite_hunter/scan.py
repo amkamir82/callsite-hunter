@@ -121,7 +121,9 @@ def scan(workspace, refresh=False):
     # pass 1: keep the definitions (callees and what they hand parameters on to); note which
     # functions the type I callees' values are handed to
     kept, handed = [], set()
+    callers = values.CallerRanges(types.private)
     for m in graph.iterate(exported):
+        callers.add(prepare(m))
         calling = any(m.calls(c) for c in callees)
         if m.name in callees or not calling:
             kept.append(m)
@@ -130,7 +132,7 @@ def scan(workspace, refresh=False):
         if calling:
             handed |= _handed_to(m, type_one) | _helpers_in_conditions(m, types)
         for pattern in patterns:
-            _note_result_test(prepare(m), pattern)
+            _note_result_test(m, pattern)
     for m in kept + load_definitions(workspace, commit, sorted(handed - {m.name for m in kept})):
         definitions.add(prepare(m))
 
@@ -141,6 +143,7 @@ def scan(workspace, refresh=False):
         if not any(m.calls(c) for c in callees):
             continue
         prepare(m)
+        m.entry_ranges = callers.of(m)
         for pattern in patterns:
             callee = definitions(pattern["callee"])
             for call in m.calls(pattern["callee"]):

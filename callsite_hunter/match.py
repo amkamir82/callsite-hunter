@@ -198,12 +198,79 @@ def directly_in_condition(m, call):
 def check_return(m, call, pattern, lookup=None):
     """Is the call's return value checked the way the fix checked it?"""
     verdict = _check_return(m, call, pattern)
+    if verdict["verdict"] in ("finding", "weak") and \
+            rules.is_own_limit(rules.result_requirement(pattern, m.constants)):
+        found = _own_limit(m, call)
+        if found is not None:
+            return found
     if verdict["verdict"] == "finding":
         earlier = _checked_before(m, call, pattern)
         if earlier:
             return Verdict("ok", "checked", check=earlier["check"], guard_status="sufficient",
                            handled_by="the same question was asked and checked before")
     return verdict
+
+
+def _own_limit(m, call):
+    """The fix limits one value the callee read. Another value it reads makes the same mistake
+    only if it ends up as a size, an index or a loop bound without any limit. None if it does."""
+    uses = _all_uses(m, call)
+    limited = next((found[1] for u in uses for found in [m.enclosing_condition(u)]
+                    if found and not _is_loop_condition(m, found[1])
+                    and _has_order(m, u, found[1])), None)
+    if limited is not None:
+        return Verdict("skip", "limited", check=_shown(m, limited), guard_status="unknown",
+                       detail="the rule is about a value without any limit; this one has a limit, "
+                              "which is not compared with the fix's")
+    if not any(_is_size_use(m, u) for u in uses):
+        return Verdict("skip", "no-risky-use", guard_status="none",
+                       detail="the fix limits a value used as a size; this one isn't seen to be "
+                              "used as a size, an index or a loop bound")
+    return None
+
+
+def _all_uses(m, call, depth=3):
+    """The uses of a call's result, also after it is copied or computed with."""
+    found, todo, seen = [call], [(call, depth)], set()
+    while todo:
+        node, depth = todo.pop()
+        assignment = next((a for a in m.ancestors(node) if m.node(a).get("name") == ASSIGNMENT), None)
+        if assignment is None or assignment in seen or depth == 0:
+            continue
+        seen.add(assignment)
+        lhs = m.arguments(assignment)[0]
+        if node in set(m.descendants(lhs)):
+            continue
+        var = norm(m.code(lhs)) if m.is_operator(lhs) else (m.node(lhs).get("name") or norm(m.code(lhs)))
+        uses = [u for u in _flow(m, lhs, var) if u != assignment] or _later_uses(m, assignment, var)
+        found += uses
+        todo += [(u, depth - 1) for u in uses]
+    return found
+
+
+def _has_order(m, use, root):
+    """Is this use compared with something by size, other than with zero?"""
+    op, other = _tested(m, use, root)
+    return op in ("<", ">", "<=", ">=") and (other is None or m.constant_value(other) != 0)
+
+
+def _is_size_use(m, use):
+    found = m.enclosing_condition(use)
+    if found is not None and _is_loop_condition(m, found[1]):
+        return True
+    child = use
+    for parent in m.ancestors(use):
+        n = m.node(parent)
+        if n["label"] == "CALL":
+            args = m.arguments(parent)
+            if n.get("name") in INDEXING and len(args) > 1 and args[1] == child:
+                return True
+            if not m.is_operator(parent) and csyntax.takes_size(n.get("name") or ""):
+                return True
+        elif n["label"] in ("BLOCK", "CONTROL_STRUCTURE"):
+            return False
+        child = parent
+    return False
 
 
 def _check_return(m, call, pattern):
@@ -567,6 +634,14 @@ def check_output(m, call, pattern, lookup=None):
             all(_result_protects(m, call, u, index) for u in unchecked):
         return Verdict("ok", "result-checked", value=term, guard_status="sufficient",
                        handled_by="the call's own return value is checked before the value is used")
+    unset = failure is not None and failure.operator == "==" and failure.number == 0
+    if unset and not tests and all(_result_protects(m, call, u, index) for u in unchecked):
+        # Lower, but not gone: the fixed function may have had this test too. Only for a rule about
+        # a missing value. Written is not valid: a successful call may store a number that is too large.
+        return Verdict("weak", "result-tested", value=term, guard_status="none",
+                       handled_by="the call's own return value is checked before the value is used",
+                       detail=f"{term} is used without a check of its own, but only after the "
+                              "result of the call was tested")
     if tests:
         return Verdict("weak", "checked-differently", check=_shown(m, tests[0][1]), value=term,
                        guard_status="unknown",
@@ -982,6 +1057,11 @@ def check_arguments(m, call, pattern, callee=None, lookup=None):
                               "not shown to reject everything the fix rejects"
                               + (" (possible values: {} to {})".format(*unproven["possible"])
                                  if "possible" in unproven else ""))
+    if "limited" in statuses:
+        # not ok: whether that limit is the right one is another question than the rule's
+        return Verdict("skip", "limited", arguments=results, guard_status="unknown",
+                       detail="the rule is about a value without any limit; this one has a limit, "
+                              "which is not compared with the fix's")
     if "callee" in statuses:
         return Verdict("skip", "callee-checks", arguments=results, guard_status="sufficient",
                        handled_by=reasons[0], detail=reasons[0])
@@ -992,9 +1072,113 @@ def check_arguments(m, call, pattern, callee=None, lookup=None):
                    handled_by=reasons[0], detail=reasons[0])
 
 
+def _check_size(m, call, arg, fix, v):
+    """A rule about how a size is computed: does this size have the mistake the fix corrected?"""
+    names = {v.text(n) for n, x in m.nodes.items() if x["label"] == "IDENTIFIER"} | {
+        norm(m.code(n)) for n, x in m.nodes.items() if x.get("name") in TERM_OPERATORS}
+    found = {fix.compare(m.code(s), names) for s in _computed_from(m, arg, m.cfg_node(call), v)}
+    if "old" in found:
+        return {"status": "unguarded"}
+    return {"status": "guarded"} if "new" in found else {"status": "other-shape"}
+
+
+def _computed_from(m, arg, target, v):
+    """The argument, and for a variable the expressions it was assigned from."""
+    sources, place = [arg], v.inner(arg)
+    if m.node(place)["label"] == "IDENTIFIER":
+        for write in v._region(target, v.places(place))[1]:
+            args = m.arguments(write) if write is not values.ENTRY else []
+            if len(args) == 2 and m.node(write).get("name") == ASSIGNMENT:
+                sources.append(args[1])
+    return sources
+
+
+def _check_widened(m, call, arg, v):
+    """A rule about a product computed in a narrow type: can this one wrap before it is used?"""
+    target, seen = m.cfg_node(call), False
+    for source in _computed_from(m, arg, target, v):
+        for d in m.descendants(source):
+            args = m.arguments(d)
+            if m.node(d).get("name") != SHAPE_NAMES["*"] or m.is_constant(d) or len(args) != 2:
+                continue
+            seen, kind = True, v.basic_type(d)
+            if kind and values.BASE_TYPES[kind][0] <= 4 and v.may_wrap(d, target):
+                return {"status": "unguarded"}
+    if not seen:
+        return {"status": "other-shape"}
+    return {"status": "safe", "handled_by": "the product isn't shown to wrap in its type"}
+
+
+def _has_limit(m, arg, target, v):
+    """Is the value limited from above on every path, by whatever bound? A loop condition is none."""
+    part = v.inner(arg)
+    if m.node(part).get("name") == values.CONDITIONAL:
+        return v.minimum_or_maximum(m.arguments(part)) == "min"
+    region, writes = v._region(target, v.places(part))
+    text = v.text(part)
+    for write in writes:
+        args = m.arguments(write) if write is not values.ENTRY else []
+        copied = len(args) == 2 and m.node(write).get("name") == ASSIGNMENT and v.text(args[0]) == text
+        if any(f.operator in ("<", "<=", "==") and f.right != 0 and not _in_loop_condition(m, f.node)
+               for f in v.facts(part, target, write, region)):
+            continue
+        # the clamp itself: `if (n > room) n = room;`, or a smaller value than another one
+        source = v.inner(args[1]) if copied else None
+        if source is not None and (_is_bound_of(m, v, text, source) or (
+                m.node(source).get("name") == values.CONDITIONAL
+                and v.minimum_or_maximum(m.arguments(source)) == "min")):
+            continue
+        return False
+    return bool(writes)
+
+
+def _is_bound_of(m, v, text, source):
+    """Does a condition of this function compare the value with what is assigned to it here?"""
+    wanted = v.text(source)
+    return m.constant_value(source) is not None or any(
+        fact.right != 0 and v.text(fact.right) == wanted
+        for point, _ in v._points.get(text, ()) for fact in v.facts_of(point, True)
+        if v.text(fact.left) == text)
+
+
+def _destination_has_size(m, call, index, arg, v):
+    """`p = alloc(n + 1); memcpy(p, s, n)`: the destination was made for this size."""
+    place = SIZED_WRITES.get(m.node(call).get("name"))
+    if place is None or place[1] != index:
+        return False
+    target, destination = m.cfg_node(call), v.inner(m.arguments(call)[place[0]])
+    offsets = set()
+    if m.node(destination).get("name") == SHAPE_NAMES["+"]:  # `p + k`: made for k + n
+        destination, *others = [v.inner(a) for a in m.arguments(destination)]
+        offsets = {v.text(o) for o in others}
+    if not v._is_place(destination):
+        return False
+    writes = v._region(target, v.places(destination))[1]
+    sizes = {v.text(s) for s in _computed_from(m, arg, target, v)}
+    return bool(writes) and all(
+        write is not values.ENTRY and m.node(write).get("name") == ASSIGNMENT
+        and any(sizes & _summands(m, v, a) and offsets <= _summands(m, v, a)
+                for d in m.descendants(m.arguments(write)[-1])
+                if m.node(d)["label"] == "CALL" and not m.is_operator(d) for a in m.arguments(d))
+        for write in writes)
+
+
+def _summands(m, v, nid):
+    """`n + 1` -> {n + 1, n, 1}: a buffer of that size holds n. Also through a variable."""
+    nid = v.inner(nid)
+    found = {v.text(nid)}
+    if m.node(nid).get("name") in (SHAPE_NAMES["+"], SHAPE_NAMES["*"]):
+        for a in m.arguments(nid):
+            found |= _summands(m, v, a)
+    return found
+
+
 def _check_argument(m, call, arg, pattern, critical, callee, lookup):
     index, target = critical["index"], m.cfg_node(call)
     entry = {"index": index, "code": m.code(arg)}
+    fix = rules.size_fix(pattern)
+    if fix is not None and (fix.fixed_number or not m.is_constant(arg)):
+        return {**entry, **_check_size(m, call, arg, fix, values.of(m, lookup))}
     if m.is_constant(arg):
         return {**entry, "status": "constant"}
     wanted = set(critical.get("shape", []))
@@ -1009,6 +1193,12 @@ def _check_argument(m, call, arg, pattern, critical, callee, lookup):
     if guard:
         entry["guard"] = guard
     v = values.of(m, lookup)
+    if (pattern.get("guard") or {}).get("kind") == "widened":
+        return {**entry, **_check_widened(m, call, arg, v)}
+    if _destination_has_size(m, call, index, arg, v):
+        return {**entry, "status": "safe", "handled_by": "the destination was allocated with this size"}
+    if rules.is_local_limit(pattern, critical, m.constants) and _has_limit(m, arg, target, v):
+        return {**entry, "status": "limited"}
     requirements = rules.argument_requirements(pattern, critical, m.constants)
     if _guard_is_enough(m, call, arg, critical, requirements, v):
         if guard:

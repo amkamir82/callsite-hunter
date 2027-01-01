@@ -61,7 +61,9 @@ class MatchTest(unittest.TestCase):
         joern.parse(src, cls.tmp / "cpg.bin", cls.tmp / "joern.log")
         joern.export(cls.tmp / "cpg.bin", ["gdGetBuf", "gdGetWord", "gdMalloc", "sscanf", "create",
                                             "fill", "get", "store_limit", "store_same", "store_null",
-                                            "store_by_pointer", "too_large", "too_large_loose"],
+                                            "store_by_pointer", "too_large", "too_large_loose", "reserve",
+                                            "memcpy", "read_count", "small_only", "one_unknown",
+                                            "in_table", "shared_function"],
                      cls.tmp / "graph.jsonl", cls.tmp / "joern.log")
         cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.jsonl")}
         constants = joern.constant_macros(src)
@@ -74,6 +76,11 @@ class MatchTest(unittest.TestCase):
         cls.definitions = scan.Definitions(scan.pointer_targets(src, types.returns))
         for m in cls.methods.values():
             cls.definitions.add(m)
+        callers = values.CallerRanges(types.private)
+        for m in cls.methods.values():
+            callers.add(m)
+        for m in cls.methods.values():
+            m.entry_ranges = callers.of(m)
 
     @classmethod
     def tearDownClass(cls):
@@ -216,9 +223,57 @@ class MatchTest(unittest.TestCase):
         # the fixed function tested the result all along, so that is not what was missing
         check = {**GET["check"], "result_test_helps": False}
         self.assertGuard("out_result", {**GET, "check": check}, "finding", "none")
+        # ... which lowers a rule about a missing value, but not one about a limit
+        check = {**check, "operator": "==", "compared_to": {"kind": "constant", "text": "0"}}
+        self.assertGuard("out_result", {**GET, "check": check}, "weak", "none", "own return value")
+        self.assertGuard("out_result_ignored", {**GET, "check": check}, "finding", "none")
+
+    def test_a_size_rule_needs_the_same_mistake(self):
+        rule = fill_rule("4 * n", callee="reserve", index=0, kind="size", replaces="3 * n")
+        self.assertVerdict("size_old", rule, "finding", "missing-guard")
+        self.assertVerdict("size_through_variable", rule, "finding", "missing-guard")
+        self.assertVerdict("size_new", rule, "ok", "guarded")
+        self.assertVerdict("size_unrelated", rule, "skip", "other-shape")
+        # `n` alone looks like any size: the function must also know what the fix adds
+        rule = fill_rule("rows + extra", callee="reserve", index=0, kind="size", replaces="rows")
+        self.assertVerdict("size_plain", rule, "skip", "other-shape")
+        self.assertVerdict("size_plain_extra", rule, "finding", "missing-guard")
+
+    def test_a_widened_product_must_be_able_to_wrap(self):
+        rule = fill_rule("a * (size_t) b", kind="widened", replaces="a * b")
+        rule["critical_args"][0]["shape"] = ["*"]
+        self.assertVerdict("widen_wraps", rule, "finding", "missing-guard")
+        self.assertVerdict("widen_small", rule, "ok", "safe-value")
+        self.assertVerdict("guard_same", rule, "skip", "other-shape")
+
+    def test_a_clamp_at_a_local_limit(self):
+        rule = fill_rule("(len > avail)", callee="memcpy", index=2, kind="clamp")
+        self.assertVerdict("room_any_limit", rule, "skip", "limited")
+        self.assertVerdict("room_no_limit", rule, "finding", "missing-guard")
+        self.assertVerdict("room_made_for_it", rule, "ok", "safe-value")
+        self.assertVerdict("room_after_start", rule, "ok", "safe-value")
+        self.assertVerdict("room_start_forgotten", rule, "finding", "missing-guard")
+
+    def test_a_limit_of_one_value_is_not_a_rule_for_all(self):
+        rule = {"type": "I", "callee": "read_count", "check": {
+            "value": {"kind": "return"}, "polarity": "failure", "operator": ">",
+            "compared_to": {"kind": "expression", "text": "size_of(file)"}}}
+        self.assertVerdict("count_as_size", rule, "finding", "stored-unchecked")
+        self.assertVerdict("count_as_data", rule, "skip", "no-risky-use")
+        self.assertVerdict("count_limited", rule, "skip", "limited")
+
+    def test_all_callers_of_a_static_function(self):
+        self.assertVerdict("small_only", TOO_LARGE, "ok", "safe-value")
+        for function in ("one_unknown", "in_table", "shared_function"):
+            self.assertVerdict(function, TOO_LARGE, "finding", "missing-guard")
 
 
 class GraphTest(unittest.TestCase):
+    def test_a_macro_joern_does_not_know_is_still_that_macro(self):
+        m = graph.Method({"name": "f", "entry": 1, "exit": 2, "nodes": [
+            {"id": 3, "label": "IDENTIFIER", "name": "NULL", "code": "<unknown> NULL"}]})
+        self.assertEqual(m.code(3), "NULL")
+
     def test_an_assignment_with_one_side_is_an_unknown_write(self):
         m = graph.Method({
             "name": "f", "entry": 1, "exit": 2, "ast": [[3, 4], [5, 6], [5, 7]], "nodes": [

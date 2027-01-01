@@ -12,6 +12,7 @@ look at, and comparisons of two variables are only followed for differences (`a 
 """
 
 import re
+from collections import Counter
 from contextlib import contextmanager
 
 from . import csyntax as cs
@@ -70,6 +71,7 @@ class Types:
 
     def __init__(self):
         self.typedefs, self.fields, self.returns = {}, {}, {}
+        self.private = {}  # static functions only ever called by name -> number of calls
         self.readers = set()  # functions that only take const pointers: asking twice is the same
 
     def resolve(self, name):
@@ -101,7 +103,32 @@ def read_types(src_dir):
             add_types(types, sources[-1])
     for code in sources:  # after all typedefs are known
         _read_definitions(types, code)
+    types.private = _private_functions(sources)
     return types
+
+
+COMMENT_RE = re.compile(r'/\*.*?\*/|//[^\n]*|"(?:\\.|[^"\\\n])*"', re.S)
+STATIC = r"^[ \t]*(?:\w+[ \t]+)*?static\b[^;{}()=]*?(\w+)\s*\([^;{}]*\)"
+STATIC_DEFINITION_RE = re.compile(STATIC + r"\s*\{", re.M)
+STATIC_PROTOTYPE_RE = re.compile(STATIC + r"[^;{}()]*;", re.M)
+NAME_RE = re.compile(r"\b(\w+)\b(\s*\()?")
+
+
+def _private_functions(sources):
+    """Static functions defined once whose name is always followed by an argument list: nobody has
+    their address, so the calls in the text are all there are. {name: number of calls}"""
+    sources = [COMMENT_RE.sub(" ", code) for code in sources]
+    defined = Counter(name for code in sources for name in STATIC_DEFINITION_RE.findall(code))
+    names = {name for name, times in defined.items() if times == 1}
+    called, other = Counter(), set()
+    for code in sources:
+        for name, call in NAME_RE.findall(code):
+            if name in names:
+                called[name] += 1
+                if not call:
+                    other.add(name)
+        called.subtract(name for name in STATIC_PROTOTYPE_RE.findall(code) if name in names)
+    return {name: called[name] - 1 for name in names - other}
 
 
 # `MY_EXPORT size_t length_of(const T *x) {`: an unknown macro in front hides the type from the
@@ -585,7 +612,8 @@ class Values:
         """The range a write leaves behind."""
         m = self.m
         if write is ENTRY:
-            return limits
+            found = m.entry_ranges.get(self.text(nid))
+            return _fit(found, limits) if found else limits
         name, args = m.node(write).get("name", ""), m.arguments(write)
         if not args or self.text(args[0]) != self.text(nid):
             if not m.is_operator(write):
@@ -678,6 +706,13 @@ class Values:
         found = self.range(nid, at)
         wrapped, self._wrapped = self._wrapped, before
         return _empty(found, failure) and not (wrapped and failure.operator in (">", ">="))
+
+    def may_wrap(self, nid, at):
+        """Can this product or sum be larger than its type holds?"""
+        before, self._wrapped = self._wrapped, False
+        self.range(nid, at)
+        wrapped, self._wrapped = self._wrapped, before
+        return wrapped
 
     def _excluded_by_facts(self, nid, at, failure, depth):
         region, writes = self._region(at, self.places(nid))
@@ -887,6 +922,38 @@ def of(m, lookup=None):
     if getattr(m, "values", None) is None:
         m.values = Values(m, lookup)
     return m.values
+
+
+class CallerRanges:
+    """What the callers of private functions pass for each parameter, one level up. A function has
+    ranges only if every call in the source text was seen in a graph, with the right number of
+    arguments; then no caller can pass anything else."""
+
+    def __init__(self, private):
+        self.private, self.calls = private, {}
+
+    def add(self, m):
+        calls = [c for c in m.calls() if m.node(c).get("name") in self.private]
+        v = Values(m) if calls else None
+        for call in calls:
+            at = m.cfg_node(call)
+            self.calls.setdefault(m.node(call)["name"], []).append(
+                [None if v.may_wrap(a, at) else v.range(a, at) for a in m.arguments(call)])
+
+    def of(self, m):
+        """{parameter: (low, high)} for a function."""
+        calls, parameters = self.calls.get(m.name, []), sorted(m.parameters, key=lambda p: p["index"])
+        if not calls or len(calls) != self.private.get(m.name) or \
+                any(len(c) != len(parameters) for c in calls):
+            return {}
+        found = {}
+        for parameter, ranges in zip(parameters, zip(*calls, strict=True), strict=True):
+            limits = m.types.limits(parameter.get("type") or "")
+            if limits and None not in ranges:
+                low, high = _union(list(ranges))
+                if limits[0] <= low and high <= limits[1] and (low, high) != limits:
+                    found[parameter["name"]] = (low, high)
+        return found
 
 
 def output_range(lookup, name, index, depth=2):

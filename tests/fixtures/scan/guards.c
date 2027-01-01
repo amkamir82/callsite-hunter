@@ -3,7 +3,7 @@
 #include <stddef.h>
 typedef unsigned short u16;
 typedef unsigned char byte;
-struct box { u16 width; size_t length; int (*store)(char *, size_t); };
+struct box { u16 width; size_t length; int (*store)(char *, size_t); int (*other)(char *, size_t); };
 #define MIN(a, b) (((a) < (b)) ? (a) : (b))
 #define FILL_FROM(unused, b, n) { if ((b)[0] != 0) fill(b, n); }
 #define ROOM 500
@@ -56,3 +56,41 @@ void out_result(void) { size_t n; if (get(&n) != 1) return; use(n + 1); }
 void out_result_ignored(void) { size_t n; get(&n); use(n + 1); }
 void out_guard(void) { size_t n; get(&n); if (n > 1000) return; use(n + 1); }
 void out_guard_loose(void) { size_t n; get(&n); if (n > HUGE_ROOM) return; use(n + 1); }
+
+/* a fix that computes a size in another way: `3 * n` -> `4 * n`, `n` -> `n + extra` */
+void *reserve(size_t n);
+void size_old(size_t w) { use_block(reserve(3 * w)); }
+void size_new(size_t w) { use_block(reserve(4 * w)); }
+void size_through_variable(size_t w) { size_t need = 3 * w; use_block(reserve(need)); }
+void size_unrelated(size_t w) { use_block(reserve(w)); }
+void size_plain(size_t rows) { use_block(reserve(rows)); }
+void size_plain_extra(size_t rows, size_t extra) { use_block(reserve(rows)); use(extra); }
+
+/* a fix that only widens a product */
+void widen_wraps(char *b, int w, int h) { fill(b, w * h); }
+void widen_small(char *b, const byte *p) { fill(b, p[0] * p[1]); }
+
+/* a clamp at a limit only the fixed function knows */
+void room_any_limit(char *b, size_t n, size_t left) { if (n > left) n = left; memcpy(b, b + 1, n); }
+void room_no_limit(char *b, const char *s, size_t n) { memcpy(b, s, n); }
+void room_made_for_it(const char *s, size_t n) { char *p = malloc(n + 1); memcpy(p, s, n); }
+void room_after_start(const char *s, size_t k, size_t n) { char *p = malloc(k + n); memcpy(p + k, s, n); }
+void room_start_forgotten(const char *s, size_t k, size_t n) { char *p = malloc(n); memcpy(p + k, s, n); }
+
+/* values a reader returns; the fix limits one of them */
+size_t read_count(const byte *p);
+void count_as_size(const byte *p) { size_t n = read_count(p); use_block(malloc(n * 2)); }
+void count_limited(const byte *p) { size_t n = read_count(p); if (n > ROOM) return; use_block(malloc(n)); }
+void count_as_data(const byte *p, struct box *x) { size_t n = read_count(p); if (n == 7) x->length = 1; }
+
+/* static functions: what all their callers pass */
+static void small_only(char *b, size_t n) { fill(b, n); }
+void small_caller_a(char *b) { small_only(b, 10); }
+void small_caller_b(char *b, const byte *p) { small_only(b, p[0]); }
+static void one_unknown(char *b, size_t n) { fill(b, n); }
+void unknown_caller_a(char *b) { one_unknown(b, 10); }
+void unknown_caller_b(char *b, size_t n) { one_unknown(b, n); }
+static int in_table(char *b, size_t n) { fill(b, n); return 0; }
+void table_caller(struct box *x, char *b) { x->other = in_table; in_table(b, 10); }
+void shared_function(char *b, size_t n) { fill(b, n); }
+void shared_caller(char *b) { shared_function(b, 10); }
