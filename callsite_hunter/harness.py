@@ -15,6 +15,7 @@ import binascii
 import functools
 import json
 import re
+import shutil
 from collections import deque
 from pathlib import Path
 
@@ -24,6 +25,8 @@ FUZZ_ENTRY = "LLVMFuzzerTestOneInput"
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cxx"}
 MAX_SEED_BYTES = 1 << 20
 MAX_SEEDS = 64
+MAX_GENERATED = 3
+EMPTY_SEED = b"\0" * 64
 SUFFIX_ALIASES = {"jpg": "jpeg", "tif": "tiff", "lzh": "lha"}
 
 
@@ -109,6 +112,10 @@ class CallGraph:
             self._trees[starts] = (parents, first)
         return self._trees[starts]
 
+    def breadth(self, starts):
+        """How many functions the start functions reach."""
+        return len(self._tree(tuple(starts))[0])
+
     def callers(self, target):
         """Defined functions that may reach target, with their distance in calls. By name only,
         so a superset of what path() confirms; for ranking candidates cheaply."""
@@ -145,8 +152,10 @@ class CallGraph:
 
 @functools.lru_cache(maxsize=4096)
 def _lines(path):
-    """A source file's lines, read once per run: planning looks at thousands of functions."""
-    return Path(path).read_text(errors="replace").splitlines()
+    """A source file's lines, read once per run: planning looks at thousands of functions. Only
+    a newline ends a line, as in Joern and compilers: splitlines() also splits at form feeds."""
+    text = Path(path).read_bytes().decode(errors="replace")
+    return [line.removesuffix("\r") for line in text.split("\n")]
 
 
 @functools.lru_cache(maxsize=8)
@@ -272,16 +281,23 @@ def declaring_header(src, name):
 
 def plan(src, graph, function, file=None):
     """Pick or generate a harness that reaches function. Returns a dict describing it."""
+    return plans(src, graph, function, file)[0]
+
+
+def plans(src, graph, function, file=None):
+    """Every way to reach function, best first: the project's harnesses, else generated ones,
+    else one plan that says what a person has to write. `rank` says how good a match it is
+    (smaller is better, equal means the call graph cannot tell them apart)."""
     # the harness named after the function's file first (format_tar.c -> tar_fuzzer: one that
     # takes every format reaches it too, but spends little time on it), then the shortest chain
-    found = best_harness(graph, function, existing_harnesses(src), file)
-    if found:
-        path, chain = found
-        return {"kind": "existing", "file": path, "chain": chain}
+    ranked = ranked_harnesses(graph, function, existing_harnesses(src), file)
+    if ranked:
+        return [{"kind": "existing", "file": path, "chain": chain, "rank": rank}
+                for rank, path, chain in ranked]
 
     if function == "main":
-        return {"kind": "program", "code": None,
-                "note": "the call is in a program's main(): fuzz the program itself (not supported yet)"}
+        return [{"kind": "program", "code": None,
+                 "note": "the call is in a program's main(): fuzz the program itself (not supported yet)"}]
 
     candidates = []
     distance = graph.callers(function)  # one backward search, not one forward search per function
@@ -295,21 +311,20 @@ def plan(src, graph, function, file=None):
                 if len(candidates) >= 20:
                     break
     if candidates:
-        _, name, chain, call = min(candidates)
-        header = declaring_header(src, name)
-        return {"kind": "generated", "entry": name, "chain": chain,
-                "code": generated_harness(call.format(f=name), header)}
+        return [{"kind": "generated", "entry": name, "chain": chain, "rank": (length,),
+                 "code": generated_harness(call.format(f=name), declaring_header(src, name))}
+                for length, name, chain, call in sorted(candidates)[:MAX_GENERATED]]
 
     callers = public_callers(src, graph, function)
-    return {"kind": "needed", "entries": callers,
-            "code": skeleton(function, callers, graph)}
+    return [{"kind": "needed", "entries": callers, "code": skeleton(function, callers, graph)}]
 
 
-def best_harness(graph, function, harnesses, file=None):
-    """Of (harness, functions it calls) pairs, the one to fuzz function with: named after the
-    function, then named after its file (format_tar.c -> tar_fuzzer: a harness that takes every
-    format reaches it too, but spends little time on it), then the shortest chain. Returns
-    (harness, chain) or None."""
+def ranked_harnesses(graph, function, harnesses, file=None):
+    """Of (harness, functions it calls) pairs, those that reach function, best first, as
+    (rank, harness, chain). Best is: named after the function, then named after its file
+    (format_tar.c -> tar_fuzzer: a harness that takes every format reaches it too, but spends
+    little time on it), then the shortest chain, then the one that reaches the fewest other
+    functions. The path only gives equal ranks a fixed order; verify.choose settles those."""
     file = file or (graph.functions.get(function) or [{}])[0].get("file", "")
     target_words = _words(Path(file).stem)
     ranked = []
@@ -317,9 +332,16 @@ def best_harness(graph, function, harnesses, file=None):
         chain = graph.path(calls, function, file)
         stem = Path(path).stem
         if chain or stem == function:
-            ranked.append((stem != function, -len(target_words & _words(stem)), len(chain or []),
-                           str(path), path, chain or []))
-    return min(ranked)[-2:] if ranked else None
+            rank = (stem != function, -len(target_words & _words(stem)), len(chain or []),
+                    graph.breadth(calls))
+            ranked.append((rank, path, chain or []))
+    return sorted(ranked, key=lambda r: (r[0], str(r[1])))
+
+
+def best_harness(graph, function, harnesses, file=None):
+    """The first of ranked_harnesses as (harness, chain), or None."""
+    ranked = ranked_harnesses(graph, function, harnesses, file)
+    return ranked[0][1:] if ranked else None
 
 
 def public_callers(src, graph, function, limit=5):
@@ -356,8 +378,10 @@ def skeleton(function, callers, graph):
 def seeds(src, harness, out, limit=MAX_SEEDS, given=None):
     """Starting inputs: the given folder (seeds written for a hand-made harness), else the
     harness's own corpus, else project files whose extension appears in the harness or entry
-    name (fuzz_bmp_decode -> *.bmp). Returns how many were copied."""
-    out.mkdir(parents=True, exist_ok=True)
+    name (fuzz_bmp_decode -> *.bmp). Returns how many were copied; 0 means the harness has no
+    real input to start from, which the caller must report (see empty_seed)."""
+    shutil.rmtree(out, ignore_errors=True)  # an earlier run's seeds would count as real ones
+    out.mkdir(parents=True)
     words = set(re.findall(r"[a-z0-9]+", _name_words(harness)))
     files = sorted(p for p in given.rglob("*") if p.is_file()) if given else []
     if not files and harness.get("file"):
@@ -375,14 +399,16 @@ def seeds(src, harness, out, limit=MAX_SEEDS, given=None):
         data = path.read_bytes()
         if path.suffix == ".uu":
             data = uudecode(data)
-            if not data:
-                continue
+        if not data.strip(b"\0"):  # nothing in it
+            continue
         (out / f"seed{copied:03d}{_seed_suffix(path)}").write_bytes(data)
         copied += 1
-    if not copied:
-        (out / "seed000").write_bytes(b"\0" * 64)
-        copied = 1
     return copied
+
+
+def empty_seed(out):
+    """AFL++ needs one input: zero bytes, only when the user asked to fuzz without real seeds."""
+    (out / "seed000").write_bytes(EMPTY_SEED)
 
 
 def _words(name):
