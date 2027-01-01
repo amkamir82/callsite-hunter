@@ -338,7 +338,7 @@ def judge(version, file, place, rule):
         return {"verdict": "missing", "status": "not-in-source"}
     found = find_call(version, file, place)
     if found is None:
-        return {"verdict": "missing", "status": "not-in-graph", "line": place.line}
+        return {"verdict": "missing", "status": "not-in-graph", "line": place.line, "code": place.text}
     result = version.check(*found, rule)
     return {"verdict": result["verdict"], "status": result["status"], "line": place.line,
             "code": place.text, "detail": result.get("detail", "")}
@@ -437,8 +437,11 @@ class Fix:
 
 
 def _offset(file_code, function_code):
+    """What to add to a line of the function's code to get the line in the file. The code can
+    start with empty lines, which count as lines of it."""
     index = file_code.find(function_code.strip())
-    return file_code[:index].count("\n") if index >= 0 else 0
+    leading = function_code[:len(function_code) - len(function_code.lstrip())].count("\n")
+    return file_code[:index].count("\n") - leading if index >= 0 else 0
 
 
 def learn(inputs, out):
