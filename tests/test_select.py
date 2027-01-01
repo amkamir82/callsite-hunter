@@ -2,8 +2,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from callsite_hunter import csyntax
-from callsite_hunter.select import FunctionFix
+from callsite_hunter import align, csyntax
+from callsite_hunter.select import FunctionFix, _group, _whole_function
 
 
 def fix(pre_body, post_body):
@@ -146,6 +146,199 @@ class TypeTwoTest(unittest.TestCase):
 
     def test_guard_on_unrelated_values(self):
         self.assertEqual(fix("copy(dst, n);", "if (flag) return -1;\ncopy(dst, n);").type_two(), [])
+
+
+class FailureTest(unittest.TestCase):
+    """A rule describes the failure, whichever way the fix wrote its check."""
+
+    def check(self, pre, post):
+        [p] = fix(pre, post).type_one()
+        c = p["check"]
+        return c["operator"], (c["compared_to"] or {}).get("text"), c["polarity"]
+
+    def test_value_on_the_right(self):
+        self.assertEqual(self.check("r = read_it(s, n);\nuse(s);",
+                                    "r = read_it(s, n);\nif (0 > r) return -1;\nuse(s);"),
+                         ("<", "0", "failure"))
+        self.assertEqual(self.check("read_it(s, n);\nuse(s);", "if (n != read_it(s, n)) return -1;\nuse(s);"),
+                         ("!=", "n", "failure"))
+
+    def test_use_wrapped_in_the_success_case(self):
+        # CVE-2026-109272 (ImageMagick)
+        self.assertEqual(self.check("p = make(n);\ncopy_to(p, q);",
+                                    "p = make(n);\nif (p != NULL) {\n copy_to(p, q);\n}"),
+                         ("==", "NULL", "success"))
+        # CVE-2015-8900 (ImageMagick)
+        self.assertEqual(self.check('sscanf(s, "%d", &w);\nimage->w = w;',
+                                    'if (sscanf(s, "%d", &w) == 1)\n image->w = w;'),
+                         ("!=", "1", "success"))
+
+    def test_success_with_an_else_that_leaves(self):
+        self.assertEqual(self.check("p = make(n);\nuse(p);",
+                                    "p = make(n);\nif (p != NULL) { use(p); } else { return -1; }"),
+                         ("==", "NULL", "success"))
+
+    def test_writing_through_a_pointer_uses_it(self):
+        # CVE-2025-54874 (openjpeg): the body works with *out, so r is nonzero on success
+        self.assertEqual(self.check("r = header(in, out);\nif (out && *out) { (*out)->space = 1; }",
+                                    "r = header(in, out);\nif (r && out && *out) { (*out)->space = 1; }"),
+                         ("!", None, "success"))
+
+    def test_loop_condition(self):
+        # CVE-2015-8900 (ImageMagick): the loop goes on while all is well
+        pre = "c = next_byte(in);\nwhile (c != 10) c = skip(c);"
+        self.assertEqual(self.check(pre, pre.replace("c != 10", "c != 10 && c != EOF")),
+                         ("==", "EOF", "success"))
+
+    def test_error_flag_in_the_body(self):
+        # CVE-2016-10061 (ImageMagick): the function goes on, but the status says it failed
+        self.assertEqual(self.check("fputc(c, file);", "if (fputc(c, file) != c)\n status = False;"),
+                         ("!=", "c", "failure"))
+
+    def test_atoms(self):
+        def atoms(code):
+            [(condition, _)] = csyntax.conditions(csyntax.parse(f"if ({code}) return;"))
+            return [(csyntax.bare(a.left), a.operator, a.right and csyntax.bare(a.right))
+                    for a in csyntax.atoms(condition)]
+
+        self.assertEqual(atoms("!(a < 0 || !b) && NULL == (char *) c"),
+                         [("a", ">=", "0"), ("b", "truth", None), ("c", "==", "NULL")])
+
+
+class CheckedBeforeTest(unittest.TestCase):
+    def test_the_same_text_at_another_call(self):
+        # CVE-2016-10069 (ImageMagick): reading the height was checked, reading the frames was not
+        pre = "h = ReadLong(in);\nif (h == 0) return 0;\nn = ReadLong(in);\nuse(n);"
+        post = pre.replace("use(n);", "if (n == 0) return 0;\nuse(n);")
+        [p] = fix(pre, post).type_one()
+        self.assertEqual((p["callee"], p["check"]["variable"]), ("ReadLong", "n"))
+
+    def test_rewritten_check(self):
+        pre = "p = make(n);\nif (!p) return 0;\nuse(p);"
+        self.assertEqual(fix(pre, pre.replace("!p", "p == NULL")).patterns(), [])
+
+    def test_freeing_a_result_is_not_a_check_of_the_call(self):
+        # CVE-2016-10058 (ImageMagick): the fix plugs a leak
+        self.assertEqual(fix("p = make(n);\nuse(p);\nreturn 0;",
+                             "p = make(n);\nuse(p);\nif (p != NULL) p = DestroyIt(p);\nreturn 0;").patterns(),
+                         [])
+
+    def test_string_comparison_is_not_a_failure(self):
+        self.assertEqual(fix("strncmp(p, q, 4);\nuse(p);",
+                             "if (strncmp(p, q, 4) != 0) return 0;\nuse(p);").type_one(), [])
+
+
+class OneConditionTest(unittest.TestCase):
+    """A new condition protects the call that a bad value harms, not every call that gets it."""
+
+    def callees(self, pre, post):
+        return [p["callee"] for p in fix(pre, post).type_two()]
+
+    def test_arithmetic_on_the_checked_value(self):
+        # CVE-2012-2841 (libexif): maxlen - 1 wraps around for maxlen == 0
+        body = "describe(val, maxlen);\nstrncpy(val, data, maxlen - 1);\nformat_it(e, val, maxlen);"
+        self.assertEqual(self.callees(body, "if (!maxlen) return val;\n" + body), ["strncpy"])
+
+    def test_through_a_variable(self):
+        # CVE-2016-10507 (openjpeg)
+        body = "stride = width * 4;\nbuf = calloc(1, stride * height);\nshow(width, height);"
+        post = "if (width == 0 || height == 0) return;\n" + body
+        self.assertEqual(self.callees(body, post), ["calloc"])
+        [p] = fix(body, post).type_two()
+        self.assertEqual(p["critical_args"][0]["checked"], ["height", "width"])
+
+    def test_another_branch_is_not_protected(self):
+        pre = "if (a) { copy(d, n); } else { move(d, n); }"
+        post = "if (a) { if (n > MAX) return; copy(d, n); } else { move(d, n); }"
+        self.assertEqual(self.callees(pre, post), ["copy"])
+
+    def test_null_pointer_passed_on(self):
+        # CVE-2017-13658 (ImageMagick): Destroy must not get NULL
+        [p] = fix("q = DestroyIt(q);", "if (q != NULL) q = DestroyIt(q);").type_two()
+        self.assertEqual((p["callee"], p["guard"]["requires"][0]["operator"]), ("DestroyIt", "=="))
+
+
+class RequirementTest(unittest.TestCase):
+    """guard.requires: the failure as a comparison of one argument."""
+
+    def requires(self, condition, call="copy(dst, n, m)"):
+        [p] = fix(f"{call};", f"if ({condition}) return -1;\n{call};").type_two()
+        return [(r["index"], r["operator"], r["bound"]["kind"], r["bound"]["text"], r["bound"]["index"])
+                for r in p["guard"].get("requires", [])]
+
+    def test_kinds_of_bound(self):
+        self.assertEqual(self.requires("n < 0"), [(1, "<", "constant", "0", None)])
+        self.assertEqual(self.requires("n > m"), [(1, ">", "argument", "m", 2)])
+        self.assertEqual(self.requires("n > size_of(src)"), [(1, ">", "expression", "size_of(src)", None)])
+
+    def test_bound_on_the_left(self):
+        self.assertEqual(self.requires("MAX_LEN < n"), [(1, ">", "constant", "MAX_LEN", None)])
+
+    def test_two_tests_of_one_argument(self):
+        self.assertEqual([r[1:4:2] for r in self.requires("n < 0 || n > 9", "copy(dst, n)")],
+                         [("<", "0"), (">", "9")])
+
+    def test_wrapped_call_gives_the_failure(self):
+        [p] = fix("copy(dst, n);", "if (n <= 16) { copy(dst, n); }").type_two()
+        self.assertEqual(p["guard"]["requires"], [
+            {"index": 1, "operator": ">", "bound": {"kind": "constant", "text": "16", "index": None}}])
+
+    def test_left_out_if_the_condition_needs_more(self):
+        self.assertEqual(self.requires("n > 9 && strict", "copy(dst, n)"), [])
+        self.assertEqual(self.requires("n != (int) n", "copy(dst, n)"), [])
+
+
+class ClampTest(unittest.TestCase):
+    def test_clamp(self):
+        # CVE-2013-0211 (libarchive)
+        [p] = fix("write_it(a, s);", "if (s > max)\n s = max;\nwrite_it(a, s);").patterns()
+        self.assertEqual((p["callee"], p["guard"]["kind"]), ("write_it", "clamp"))
+        self.assertEqual(p["guard"]["requires"][0]["operator"], ">")
+
+    def test_clamped_copy(self):
+        # CVE-2020-0093 (libexif)
+        [p] = fix("memcpy(d, e, s);",
+                  "int len = s;\nif (size < s) len = size;\nmemcpy(d, e, len);").patterns()
+        self.assertEqual((p["guard"]["kind"], p["critical_args"][0]["index"]), ("clamp", 2))
+
+    def test_flushed_buffer(self):
+        # CVE-2019-13305 (ImageMagick)
+        pre = "strncpy(q, src, n);\nq += n;"
+        post = "if (q - buf + n >= sizeof(buf)) { flush(buf); q = buf; }\n" + pre
+        [p] = fix(pre, post).patterns()
+        self.assertEqual((p["callee"], p["guard"]["kind"]), ("strncpy", "clamp"))
+
+    def test_checked_arithmetic_is_not_a_clamp(self):
+        pre = "n = (n + 7) & ~7;\nbuf = resize(buf, n);"
+        post = "if (n <= LIMIT) n = (n + 7) & ~7;\nbuf = resize(buf, n);"
+        self.assertEqual(fix(pre, post).type_two(), [])
+
+
+class AlignTest(unittest.TestCase):
+    def test_moved_and_changed_items(self):
+        pairs = align.pair(["a1", "b1", "c1"], ["b1", "x1", "c2", "a1"], lambda t: t, lambda t: t[0])
+        self.assertEqual(pairs, {0: 1, 2: 2, 3: 0})
+
+    def test_ambiguous_leftovers_are_not_paired(self):
+        pairs = align.pair(["a1", "m", "b"], ["m", "a2", "a3", "b"], lambda t: t, lambda t: t[0])
+        self.assertEqual(pairs, {0: 1, 3: 2})
+
+
+class GroupTest(unittest.TestCase):
+    def test_different_kinds_of_guard_stay_apart(self):
+        pre = "copy(d, n);\ncopy(e, m);"
+        found = fix(pre, "if (n < 0) return;\ncopy(d, n);\nif (m > max) m = max;\ncopy(e, m);").patterns()
+        groups = _group([{"cve": "CVE-0000-0001", **p} for p in found])
+        self.assertEqual([g["guard"]["kind"] for g in groups], ["early-exit", "clamp"])
+
+
+class WholeFunctionTest(unittest.TestCase):
+    def test_function_cut_at_form_feeds(self):
+        # Stage 1 counts a form feed as a line end when it cuts, but not when it finds the function
+        path = Path(tempfile.mkdtemp()) / "post.c"
+        path.write_text("int a;\n\f\nint b;\nint f(int n)\n{\n  use(n);\n  return n;\n}\n")
+        cut = "int b;\nint f(int n)\n{\n  use(n);\n  return n;"
+        self.assertEqual(_whole_function(cut, path, "f"), "int f(int n)\n{\n  use(n);\n  return n;\n}")
 
 
 class ProjectExitTest(unittest.TestCase):
