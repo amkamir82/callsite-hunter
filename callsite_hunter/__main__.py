@@ -7,10 +7,11 @@ import signal
 import sys
 from collections import Counter
 
-from . import __version__
+from . import __version__, bench
 from .backends.joern import JoernError
 from .collect import collect, run_analyzer
 from .fuzz import FuzzError
+from .git import GitError
 from .nvd import NVDSearch
 from .scan import scan
 from .select import select
@@ -59,6 +60,17 @@ def build_parser():
     p.add_argument("--inject-failure", action="store_true",
                    help="also run each unchecked call once with it reporting failure, in the local "
                         "test build only; results are listed apart, as 'under injected fault'")
+
+    p = commands.add_parser("bench", help="test the rules on the code before and after past fixes")
+    p.add_argument("projects", nargs="*", metavar="project",
+                   help="GitHub projects (default: every project with collected fixes)")
+    p.add_argument("--inputs", metavar="DIR",
+                   help="work folder with the collected fixes and clones, only read (default: --workdir)")
+    p.add_argument("--context", choices=bench.CONTEXTS, default="near",
+                   help="what the graph covers: the fixed file with its headers and callees (near), "
+                        "the fixed file alone (file), or the whole project (whole, slow)")
+    p.add_argument("--joern-lock", metavar="FILE", help="lock file to hold while Joern runs")
+    p.add_argument("--compare", metavar="DIR", help="an earlier bench work folder: list what changed")
     return parser
 
 
@@ -116,6 +128,38 @@ def cmd_status(args):
 
 def _n(value):
     return "-" if value is None else len(value)
+
+
+def cmd_bench(args):
+    """Results go to <workdir>/<project>/bench/, the table to <workdir>/bench.txt."""
+    import json
+    from pathlib import Path
+
+    root, inputs = Path(args.workdir), Path(args.inputs or args.workdir)
+    if args.projects:
+        projects = [Project.parse(p) for p in args.projects]
+    else:
+        projects = [Project(*p.name.split("__", 1)) for p in sorted(inputs.glob("*__*"))
+                    if (p / "1-collect" / "analyzer" / "final").is_dir()]
+    if not projects:
+        raise ValueError(f"no collected fixes in {inputs}; run `collect` first")
+    results, changes = {}, []
+    for project in projects:
+        out = Workspace(project, root).dir / "bench"
+        results[project.name] = bench.run(Workspace(project, inputs), out, args.context, args.joern_lock)
+        if args.compare:
+            old = Workspace(project, args.compare).dir / "bench" / "gate.json"
+            rows = json.loads(old.read_text()) if old.exists() else []
+            changes += bench.compare(rows, results[project.name][0])
+    text = bench.report(results)
+    (root / "bench.txt").write_text(text + "\n")
+    print(text)
+    if args.compare:
+        print(f"\n{len(changes)} rules changed since {args.compare}:")
+        for (cve, kind, callee, code), before, after in changes:
+            print(f"  {cve} {kind} {callee} `{code[:50]}`: {before} -> {after}")
+    print(f"\nDetails: {root}/<project>/bench/gate.json and cross.json")
+    return 0
 
 
 def cmd_triage(args):
@@ -235,9 +279,9 @@ def main(argv=None):
                         format="%(levelname)s %(message)s")
     try:
         commands = {"collect": cmd_collect, "select": cmd_select, "scan": cmd_scan, "status": cmd_status,
-                    "triage": cmd_triage, "verify": cmd_verify}
+                    "triage": cmd_triage, "verify": cmd_verify, "bench": cmd_bench}
         return commands[args.command](args)
-    except (ValueError, JoernError, FuzzError) as e:
+    except (ValueError, JoernError, FuzzError, GitError) as e:
         logging.error("%s", e)
         return 2
 
