@@ -314,6 +314,57 @@ class ClampTest(unittest.TestCase):
         self.assertEqual(fix(pre, post).type_two(), [])
 
 
+class SizeTest(unittest.TestCase):
+    """The fix computes the size a call gets differently."""
+
+    def rule(self, pre, post):
+        [p] = fix(pre, post).patterns()
+        requires = p["guard"].get("requires")
+        return p["callee"], p["guard"]["kind"], requires and requires[0]["operator"]
+
+    def test_larger_argument(self):
+        # CVE-2019-10131 and CVE-2016-7528 (ImageMagick)
+        self.assertEqual(self.rule("p = alloc(n, 4);", "p = alloc(n + 1, 4);"), ("alloc", "size", "<"))
+        self.assertEqual(self.rule("p = alloc(n, 4);", "p = alloc(MAX(n, m), 4);"), ("alloc", "size", "<"))
+
+    def test_changed_variable(self):
+        # CVE-2021-3610 (ImageMagick)
+        self.assertEqual(self.rule("n = 2 * strip;\np = alloc(n);", "n = 4 * strip;\np = alloc(n);"),
+                         ("alloc", "size", "<"))
+
+    def test_new_variable(self):
+        # CVE-2019-13307 (ImageMagick)
+        self.assertEqual(self.rule("int n = f();\np = alloc(n);",
+                                   "int rows = MAX(f(), g());\np = alloc(rows);"),
+                         ("alloc", "size", "<"))
+
+    def test_added_to_a_size(self):
+        # CVE-2023-3195 (ImageMagick)
+        self.assertEqual(self.rule("n = a * b;\np = alloc(n);", "n = a * b;\nn += c;\np = alloc(n);"),
+                         ("alloc", "size", "<"))
+
+    def test_smaller_length(self):
+        # CVE-2026-109273 (ImageMagick)
+        self.assertEqual(self.rule("set_length(s, i + 1);", "set_length(s, i);"), ("set_length", "size", ">"))
+
+    def test_wide_multiplication(self):
+        # CVE-2016-5844 (libarchive)
+        self.assertEqual(self.rule("n = 2048 * v->at;\nconsume(a, n);",
+                                   "n = 2048 * (int64_t) v->at;\nconsume(a, n);"),
+                         ("consume", "widened", None))
+
+    def test_nothing_claimed(self):
+        for pre, post in (("p = alloc(n);", "p = alloc(m);"),               # other names
+                          ("p = alloc(n);", "p = alloc((size_t) n);"),      # style
+                          ("p = alloc(n, 4 * m);", "p = alloc(n * m, 4);"),  # the same product
+                          ("char *p;\nread_it(p, 4);", "char *p;\nread_it(p + 1, 4);"),  # a pointer
+                          # a new name for the same value
+                          ("write_it(p, 9 - left);", "int n = 0;\nn = 9 - left;\nwrite_it(p, n);"),
+                          ("n += 2 * a;\np = alloc(n);", "q = 2 * a;\nn += q;\np = alloc(n);"),
+                          ("show(n);", "show(n + 1);")):                     # takes no size
+            self.assertEqual([p["guard"]["condition"] for p in fix(pre, post).patterns()], [], post)
+
+
 class AlignTest(unittest.TestCase):
     def test_moved_and_changed_items(self):
         pairs = align.pair(["a1", "b1", "c1"], ["b1", "x1", "c2", "a1"], lambda t: t, lambda t: t[0])

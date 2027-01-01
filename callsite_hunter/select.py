@@ -22,7 +22,7 @@ import re
 from collections import Counter
 from pathlib import Path
 
-from . import align
+from . import align, sizes
 from . import csyntax as cs
 
 log = logging.getLogger(__name__)
@@ -173,7 +173,81 @@ class FunctionFix:
                                      for a in cs.ancestors(cond))]
 
     def patterns(self):
-        return self.type_one() + self.type_two()
+        return self.type_one() + self.type_two() + self.resized()
+
+    def resized(self):
+        """Calls that get a size the fix computes differently: `alloc(n)` -> `alloc(n + 1)`,
+        `alloc(MAX(n, m))` or `skip(4 * (int64_t) n)`, in the argument itself or in the variable
+        passed. The rule is type II: the old size was too small (or too large) for this call."""
+        found = []
+        for call in self.post.calls:
+            old = self.before.get(call.start_byte)
+            if old is None or not cs.takes_size(cs.callee_name(call)):
+                continue
+            changed = [(i, was, now, self._resize(was, now)) for i, (was, now) in
+                       enumerate(zip(cs.argument_nodes(old), cs.argument_nodes(call), strict=False))]
+            changed = [c for c in changed if c[3]]
+            # A smaller allocation repairs nothing: `alloc(a, b * 4)` -> `alloc(a * b, 4)`
+            smaller = any(c[3].get("operator") == ">" for c in changed)
+            if changed and not (smaller and cs.is_allocation(cs.callee_name(call))):
+                found.append(_resized_pattern(call, [(i, now, cs.operands(was), rule, ())
+                                                     for i, was, now, rule in changed]))
+        changed = [(now, self._resize(was.value, now.value), was.value)
+                   for was, now in self._changed_assignments()]
+        for now, rule, was in [*changed, *((now, rule, now.value) for now, rule in self._added_to())]:
+            if not rule:
+                continue
+            arithmetic = {op for _, inside in cs.operands(now.value) for op in inside} & cs.ARITHMETIC
+            start = {now.target: arithmetic}
+            rest = [(now.node.end_byte, self.post.root.end_byte)]
+            for call, uses in self._uses_after(start, rest, now.node):
+                name = cs.callee_name(call)
+                if cs.takes_size(name) and not (rule.get("operator") == ">" and cs.is_allocation(name)):
+                    index, node, _, shape = uses[0]
+                    if cs.bare(node) != now.target:  # computed further: no longer the same value
+                        rule = {k: v for k, v in rule.items() if k != "operator"}
+                    found.append(_resized_pattern(call, [(index, node, cs.operands(was), rule, shape)]))
+                    break
+        return found
+
+    def _resize(self, was, now):
+        if cs.norm(cs.text(was)) == cs.norm(cs.text(now)):
+            return None
+        rule = {"kind": "size", "condition": cs.text(now), "replaces": cs.text(was), "line": cs.line(now),
+                "on_failure": None}
+        if sizes.widened(was, now):
+            return {**rule, "kind": "widened"}
+        if any(self._is_address(n) for side in (was, now) for n, _ in cs.operands(side)):
+            return None
+        operator = sizes.direction(was, now, sizes.definitions(was, self.pre, self.post),
+                                   sizes.definitions(now, self.post, self.pre))
+        return {**rule, "operator": operator} if operator else None
+
+    def _is_address(self, node):
+        """Is the value a pointer: `p`, or `*b` of a `char **b`? `p + 1` is not a larger size."""
+        code = cs.bare(node)
+        name = code.lstrip("*")
+        return self.post.pointers.get(name, 0) > len(code) - len(name)
+
+    def _changed_assignments(self):
+        """(old, new) for the variables the fix computes differently."""
+        old, new = ([a for a in code.assignments if a.value is not None and not a.update]
+                    for code in (self.pre, self.post))
+        pairs = align.pair(old, new, lambda a: (a.target, cs.norm(cs.text(a.value))), lambda a: a.target)
+        return [(old[i], new[j]) for j, i in sorted(pairs.items())]
+
+    def _added_to(self):
+        """(assignment, rule) for the sizes the fix adds something to: `size += extra;`."""
+        pairs = align.pair(self.pre.assignments, self.post.assignments,
+                           lambda a: cs.norm(cs.text(a.node)), lambda a: (a.target, a.update))
+        for j, now in enumerate(self.post.assignments):
+            if j not in pairs and now.update and now.value is not None \
+                    and cs.text(now.node.child_by_field_name("operator")) == "+=" \
+                    and any(a.target == now.target and a.value is not None and not a.update
+                            for a in self.pre.assignments):
+                yield now, {"kind": "size", "condition": f"{now.target} + {cs.text(now.value)}",
+                            "replaces": now.target, "line": cs.line(now.node), "on_failure": None,
+                            "operator": "<"}
 
     def type_one(self):
         """Calls whose return value or output argument the fix starts to check."""
@@ -638,6 +712,20 @@ def _type_two_pattern(call, guard):
     return {"type": "II", "callee": cs.callee_name(call),
             "call": {"line": cs.line(call), "text": cs.text(call)},
             "guard": dict(guard), "critical_args": []}
+
+
+def _resized_pattern(call, changes):
+    """A type II rule for the sizes the fix corrected in one call. requires compares the old size
+    with the new one. changes: (index, argument, old operands, rule, arithmetic) per argument."""
+    guard = {k: v for k, v in changes[0][3].items() if k != "operator"}
+    requires = [_requires(index, rule["operator"], rule["condition"], "expression")
+                for index, _, _, rule, _ in changes if "operator" in rule]
+    if requires:
+        guard["requires"] = requires
+    return {**_type_two_pattern(call, guard), "critical_args": [
+        _critical(index, sorted({cs.bare(n) for n, _ in old if not cs.is_constant_expr(n)
+                                 and n.type != "sizeof_expression"}), node, shape)
+        for index, node, old, _, shape in changes]}
 
 
 def _add_critical(criticals, new):
