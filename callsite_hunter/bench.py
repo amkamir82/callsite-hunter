@@ -25,6 +25,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -454,9 +455,27 @@ def learn(inputs, out):
     patterns, marker = out / "patterns.json", out / "patterns.key"
     if not (patterns.exists() and marker.exists() and marker.read_text() == key):
         log.info("Learning rules from %d fixes", len(collected))
-        select_stage.select(inputs.collect_dir, out, exits)
+        rules = learn_in_parallel([p.parent for p in collected], exits)
+        patterns.write_text(json.dumps(rules, indent=1) + "\n")
         marker.write_text(key)
     return json.loads(patterns.read_text())
+
+
+def learn_in_parallel(cve_dirs, exits):
+    """select() on one fix at a time, in several processes: long functions take minutes. The
+    result is the same as in one go, because select() treats every CVE on its own."""
+    with ProcessPoolExecutor() as pool:
+        found = pool.map(_learn_one, cve_dirs, [exits] * len(cve_dirs))
+        return sorted((rule for rules in found for rule in rules), key=lambda r: r["id"])
+
+
+def _learn_one(cve_dir, exits):
+    with tempfile.TemporaryDirectory() as tmp:
+        final = Path(tmp) / "analyzer" / "final"
+        final.mkdir(parents=True)
+        (final / cve_dir.name).symlink_to(cve_dir.resolve(), target_is_directory=True)
+        select_stage.select(Path(tmp), Path(tmp) / "out", exits)
+        return json.loads((Path(tmp) / "out" / "patterns.json").read_text())
 
 
 def run(inputs, out, context="near", lock=None):
