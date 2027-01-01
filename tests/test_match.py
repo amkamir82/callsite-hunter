@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from callsite_hunter import csyntax, graph, match
+from callsite_hunter import csyntax, graph, match, rules, scan, values
 from callsite_hunter.backends import joern
 
 FIXTURE = Path(__file__).parent / "fixtures" / "scan"
@@ -19,9 +19,27 @@ RET = {"type": "I", "callee": "gdGetBuf",
 SCANF = {"type": "I", "callee": "sscanf",
          "check": {"value": {"kind": "return"}, "operator": "!=",
                    "compared_to": {"kind": "constant", "text": "1"}}}
-OUT = {"type": "I", "callee": "gdGetWord", "check": {"value": {"kind": "output", "index": 0}}}
+OUT = {"type": "I", "callee": "gdGetWord",
+       "check": {"value": {"kind": "output", "index": 0}, "polarity": "failure", "operator": ">",
+                 "compared_to": {"kind": "constant", "text": "gdMaxColors"}}}
 ALLOC = {"type": "II", "callee": "gdMalloc",
+         "guard": {"kind": "early-exit", "requires": [
+             {"index": 0, "operator": ">", "bound": {"kind": "constant", "text": "100000000"}}]},
          "critical_args": [{"index": 0, "checked": ["gdImageSX(im)"], "shape": ["*"], "factors": 2}]}
+
+
+
+
+def fill_rule(condition, callee="fill", index=1, **guard):
+    return {"type": "II", "callee": callee,
+            "guard": {"kind": "early-exit", "condition": condition, **guard},
+            "critical_args": [{"index": index, "checked": ["len"], "shape": []}]}
+
+
+TOO_LARGE = fill_rule("(len > 1000)")
+GET = {"type": "I", "callee": "get",
+       "check": {"value": {"kind": "output", "index": 0}, "operator": ">", "polarity": "failure",
+                 "compared_to": {"kind": "constant", "text": "1000"}, "result_test_helps": True}}
 
 
 def have_joern():
@@ -40,14 +58,21 @@ class MatchTest(unittest.TestCase):
         src = cls.tmp / "src"
         shutil.copytree(FIXTURE, src)
         joern.parse(src, cls.tmp / "cpg.bin", cls.tmp / "joern.log")
-        joern.export(cls.tmp / "cpg.bin", ["gdGetBuf", "gdGetWord", "gdMalloc", "sscanf", "create"],
+        joern.export(cls.tmp / "cpg.bin", ["gdGetBuf", "gdGetWord", "gdMalloc", "sscanf", "create",
+                                            "fill", "get", "store_limit", "store_same", "store_null",
+                                            "store_by_pointer", "too_large", "too_large_loose"],
                      cls.tmp / "graph.jsonl", cls.tmp / "joern.log")
         cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.jsonl")}
         constants = joern.constant_macros(src)
         exits = set(csyntax.exit_names(src)) | csyntax.DEFAULT_EXITS
+        types = values.read_types(src)
         for m in cls.methods.values():
             m.constants = constants
             m.exits = exits
+            m.types = types
+        cls.definitions = scan.Definitions(scan.pointer_targets(src, types.returns))
+        for m in cls.methods.values():
+            cls.definitions.add(m)
 
     @classmethod
     def tearDownClass(cls):
@@ -57,7 +82,7 @@ class MatchTest(unittest.TestCase):
         m = self.methods[function]
         [call] = m.calls(pattern["callee"])
         callee = self.methods.get(pattern["callee"])
-        return match.check(m, call, pattern, callee, self.methods.get)
+        return match.check(m, call, pattern, callee, self.definitions)
 
     def assertVerdict(self, function, pattern, verdict, status):
         v = self.verdict(function, pattern)
@@ -100,14 +125,117 @@ class MatchTest(unittest.TestCase):
         self.assertVerdict("alloc_unguarded", ALLOC, "finding", "missing-guard")
         self.assertVerdict("alloc_one_factor", ALLOC, "skip", "other-shape")
         self.assertVerdict("alloc_constant", ALLOC, "skip", "constant")
-        self.assertVerdict("alloc_derived", ALLOC, "ok", "guarded")    # size = w * h, w checked
-        self.assertVerdict("alloc_bail", ALLOC, "ok", "guarded")       # BAIL() never returns
+        # size = w * h, both checked from above only: two negative factors still give a large size
+        self.assertVerdict("alloc_derived", ALLOC, "weak", "guard-unproven")
+        # BAIL() never returns, so there is a guard (from above only, like alloc_derived)
+        self.assertVerdict("alloc_bail", ALLOC, "weak", "guard-unproven")
         # An `if` before the call that doesn't stop it is not a guard.
         self.assertVerdict("alloc_if_before", ALLOC, "finding", "missing-guard")
 
     def test_parameters_are_reported(self):
         v = self.verdict("alloc_unguarded", ALLOC)
         self.assertEqual(v["arguments"][0]["from_parameter"], ["h", "w"])
+
+    def assertGuard(self, function, pattern, verdict, guard, handled=None):
+        v = self.verdict(function, pattern)
+        self.assertEqual((v["verdict"], v["guard_status"]), (verdict, guard), f"{function}: {v}")
+        self.assertRegex(v.get("handled_by", ""), handled or "^$", function)
+        return v
+
+    def test_a_guard_must_be_enough(self):
+        for function in ("guard_same", "guard_stricter", "guard_const"):
+            self.assertGuard(function, TOO_LARGE, "ok", "sufficient")
+        v = self.assertGuard("guard_looser", TOO_LARGE, "weak", "unknown")
+        self.assertEqual(v["arguments"][0]["possible"], [0, 5000])
+        self.assertGuard("guard_wrong_way", TOO_LARGE, "weak", "unknown")
+        self.assertGuard("guard_clamp", TOO_LARGE, "ok", "none", "0 to 1000")
+        self.assertEqual(self.verdict("guard_clamp_half", TOO_LARGE)["verdict"], "finding")
+        # what malloc(n) or read(p + n) returned says nothing about n
+        self.assertGuard("guard_other_call", TOO_LARGE, "finding", "none")
+
+    def test_a_guard_ends_when_the_value_changes(self):
+        zero = fill_rule("(!len)")
+        self.assertGuard("guard_then_changed", zero, "weak", "unknown")
+        # MIN(n - 1, 9000) with n possibly 0 wraps around, whatever was checked before
+        under = {**zero, "critical_args": [{"index": 1, "checked": ["len"], "shape": ["-"]}]}
+        self.assertNotEqual(self.verdict("min_underflow", under)["verdict"], "ok")
+
+    def test_agreed_fields_win_over_the_condition_text(self):
+        rule = fill_rule("(strange(len) ? 1 : 0)", requires=[
+            {"index": 1, "operator": ">", "bound": {"kind": "constant", "text": "1000"}}])
+        self.assertGuard("guard_same", rule, "ok", "sufficient")
+        self.assertGuard("guard_looser", rule, "weak", "unknown")
+        # nothing known about what the fix needs: no guard can be shown to be enough
+        self.assertGuard("guard_same", fill_rule("(strange(len) ? 1 : 0)"), "weak", "unknown")
+
+    def test_values_that_cannot_fail(self):
+        self.assertGuard("min_macro", TOO_LARGE, "ok", "none", "0 to 500")
+        self.assertGuard("type_limit", TOO_LARGE, "ok", "none", "3 to 258")
+        self.assertGuard("guard_copy", TOO_LARGE, "ok", "none", "equal value")
+        self.assertGuard("type_too_wide", TOO_LARGE, "finding", "none")
+        # a product that wrapped is small; that doesn't show the real one is
+        self.assertGuard("wraps", fill_rule("(len > 0xFFFFFFFF)"), "finding", "none")
+
+    def test_macro_arguments_are_counted_as_written(self):
+        rule = fill_rule("(len > 1000)", callee="FILL_FROM", index=2)
+        self.assertGuard("macro_call", rule, "ok", "sufficient")
+        m = self.methods["macro_call"]
+        [call] = m.calls("FILL_FROM")
+        self.assertEqual([graph.bare(m.code(a)) for a in m.arguments(call)], ["0", "b", "n"])
+
+    def test_helpers(self):
+        self.assertGuard("helper_enough", TOO_LARGE, "ok", "sufficient")
+        self.assertGuard("helper_not_enough", TOO_LARGE, "weak", "unknown")
+
+    def test_callee_must_reject_the_same_thing(self):
+        def rule(callee, index=1):
+            return fill_rule("(len > 1000)", callee=callee, index=index)
+        self.assertGuard("call_same", rule("store_same"), "skip", "sufficient", "store_same checks it")
+        self.assertGuard("call_limit_tested", rule("store_limit"), "skip", "sufficient", "caller tests")
+        self.assertGuard("call_limit_untested", rule("store_limit"), "finding", "none")
+        self.assertGuard("call_null", rule("store_null"), "finding", "none")  # an unrelated check
+        self.assertGuard("call_pointer", rule("store_by_pointer", 2), "skip", "sufficient", "store_limit")
+
+    def test_result_protects_outputs(self):
+        self.assertGuard("out_result", GET, "ok", "sufficient", "own return value")
+        self.assertGuard("out_result_ignored", GET, "finding", "none")
+        self.assertGuard("out_guard", GET, "ok", "sufficient")
+        self.assertGuard("out_guard_loose", GET, "weak", "unknown")
+        # the fixed function tested the result all along, so that is not what was missing
+        check = {**GET["check"], "result_test_helps": False}
+        self.assertGuard("out_result", {**GET, "check": check}, "finding", "none")
+
+
+class RulesTest(unittest.TestCase):
+    def requirement(self, condition, kind="early-exit"):
+        rule = fill_rule(condition, kind=kind) if kind == "early-exit" else \
+            {**fill_rule(condition), "guard": {"kind": kind, "condition": condition}}
+        return [(r.kind, r.operator, r.number)
+                for r in rules.argument_requirements(rule, rule["critical_args"][0])]
+
+    def test_requirements_from_the_condition(self):
+        self.assertEqual(self.requirement("(!p || !len)"), [("value", "==", 0)])
+        self.assertEqual(self.requirement("(LIMIT < len)"), [("value", ">", None)])
+        self.assertEqual(self.requirement("(len > 0 && p)", "enclosing"), [("value", "<=", 0)])
+        self.assertEqual(self.requirement("(len != (BIG) ((size_t) len))"), [("fits", None, None)])
+        self.assertEqual(self.requirement("(len - 4 < q)"), [])
+
+    def test_result_requirement(self):
+        def result(op, kind, text, condition, **more):
+            check = {"value": {"kind": "return"}, "operator": op, "condition": condition,
+                     "compared_to": {"kind": kind, "text": text}, **more}
+            r = rules.result_requirement({"check": check})
+            return r.operator, r.number
+        # older patterns: the value on the right, and a test for success
+        self.assertEqual(result(">", "expression", "n", "(n > f(x))"), ("<", None))
+        self.assertEqual(result("!=", "expression", "(T *) NULL", "(p != (T *) NULL)"), ("==", 0))
+        self.assertEqual(result("<", "expression", "n", "(n > f(x))", polarity="failure"), ("<", None))
+
+    def test_separates(self):
+        self.assertTrue(match.separates("<=", 0, "<", 0))     # `n <= 0` also catches `n < 0`
+        self.assertFalse(match.separates("==", 0, "<", 0))    # `n == 0` doesn't
+        self.assertTrue(match.separates("==", 2, "!=", 2))
+        self.assertFalse(match.separates("<=", 0, "!=", 2))   # one value read instead of two
 
 
 if __name__ == "__main__":
