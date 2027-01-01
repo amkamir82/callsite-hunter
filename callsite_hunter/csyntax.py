@@ -48,6 +48,12 @@ def is_statement(node):
     return node.type.endswith("_statement") or node.type == "declaration"
 
 
+def enclosing_statement(node):
+    while node is not None and not is_statement(node):
+        node = node.parent
+    return node
+
+
 def calls(root):
     return [n for n in walk(root) if n.type == "call_expression" and not is_cast_call(n)]
 
@@ -171,6 +177,19 @@ def is_top_call(call):
             return False
         node = node.parent
     return True
+
+
+def checked_directly(call, condition):
+    """Is the call's return value tested by the condition, e.g. `if (f(x) != n)`?"""
+    node = call
+    while node is not None and node != condition:
+        parent = node.parent
+        if parent is None or parent.type not in PASS_THROUGH | {condition.type}:
+            return False
+        if parent.type == "assignment_expression" and parent.child_by_field_name("right") != node:
+            return False
+        node = parent
+    return node == condition
 
 
 def conditions(root):

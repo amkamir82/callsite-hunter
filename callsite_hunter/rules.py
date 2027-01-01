@@ -56,6 +56,10 @@ def is_name_of_limit(text):
     return re.fullmatch(r"[A-Z][A-Z0-9_]+|\w*M(ax|in)[A-Z]\w*", cs.norm(text or "")) is not None
 
 
+# Fixes that change a size instead of testing it: their "condition" is the new expression.
+SIZE_FIXES = {"size", "widened"}
+
+
 def argument_requirements(pattern, critical, constants=None):
     """Requirements on one critical argument of a type II pattern; [] when unknown."""
     guard = pattern.get("guard") or {}
@@ -63,7 +67,7 @@ def argument_requirements(pattern, critical, constants=None):
         return [_from_field(r, constants) for r in guard["requires"]
                 if r.get("index") == critical["index"]]
     condition = guard.get("condition")
-    if not condition:
+    if not condition or guard.get("kind") in SIZE_FIXES:
         return []
     failing = guard.get("kind") != "enclosing"  # `if (n < 0) return;` or `if (n >= 0) f(n);`
     found = []
@@ -82,6 +86,8 @@ def same_check(pattern, critical, condition):
     """Does this condition contain the fix's own test of the argument, word for word? Sites near
     the fixed one often have it, also when it is too complex for a list of comparisons."""
     guard = pattern.get("guard") or {}
+    if guard.get("kind") in SIZE_FIXES:
+        return False
     failing = guard.get("kind") != "enclosing"
 
     def parts(text):
