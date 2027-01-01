@@ -48,12 +48,6 @@ def is_statement(node):
     return node.type.endswith("_statement") or node.type == "declaration"
 
 
-def enclosing_statement(node):
-    while node is not None and not is_statement(node):
-        node = node.parent
-    return node
-
-
 def calls(root):
     return [n for n in walk(root) if n.type == "call_expression" and not is_cast_call(n)]
 
@@ -188,40 +182,118 @@ def conditions(root):
                 yield cond, node
 
 
-def checked_directly(call, condition):
-    """Is the call's return value tested by the condition, e.g. `if (f(x) != n)`?"""
-    node = call
-    while node is not None and node != condition:
-        parent = node.parent
-        if parent is None or parent.type not in PASS_THROUGH | {condition.type}:
-            return False
-        if parent.type == "assignment_expression" and parent.child_by_field_name("right") != node:
-            return False
-        node = parent
-    return node == condition
+NEGATED = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">", "truth": "!", "!": "truth"}
+FLIPPED = {"==": "==", "!=": "!=", "<": ">", ">": "<", "<=": ">=", ">=": "<="}
 
 
-def comparison(value_node, condition):
-    """How the condition tests a value: (operator, other side node or None).
+def strip(node):
+    """The expression without the parentheses and casts around it."""
+    while True:
+        if node.type == "parenthesized_expression" and node.named_child_count == 1:
+            node = node.named_children[0]
+        elif node.type == "cast_expression":
+            node = node.child_by_field_name("value")
+        elif _misparsed_cast(node):
+            node = node.child_by_field_name("arguments").named_children[0]
+        else:
+            return node
 
-    `f() != n` -> ("!=", n); `!f()` -> ("!", None); `if (f())` -> ("truth", None).
-    """
-    node = value_node
-    while node is not None and node != condition:
-        parent = node.parent
-        if parent is None:
-            break
-        if parent.type == "binary_expression":
-            op = text(parent.child_by_field_name("operator"))
-            if op in ("==", "!=", "<", "<=", ">", ">="):
-                left, right = parent.child_by_field_name("left"), parent.child_by_field_name("right")
-                return op, (right if left == node else left)
-            if op in ("&&", "||"):
-                return "truth", None
-        if parent.type == "unary_expression" and text(parent.child_by_field_name("operator")) == "!":
-            return "!", None
-        node = parent
-    return "truth", None
+
+def bare(node):
+    """The code of an expression without whitespace, casts and redundant parentheses, so
+    `(size_t) n > (max)` and `n > max` are the same."""
+    inner = strip(node)
+    if inner.child_count == 0:
+        code = text(inner)
+    else:
+        code = "".join(bare(c) for c in inner.children if c.type != "comment")
+    simple = inner.type not in ("binary_expression", "conditional_expression", "assignment_expression")
+    return code if simple or node.type != "parenthesized_expression" else f"({code})"
+
+
+class Atom:
+    """One test inside a condition. When the condition is true, `left operator right` holds, or
+    with right None: left is nonzero ("truth") or zero ("!").
+
+    path lists the && and || around the test, seen after moving every `!` inwards."""
+
+    def __init__(self, node, left, operator, right, path):
+        self.node, self.left, self.operator, self.right, self.path = node, left, operator, right, path
+
+    def alone_implies(self, connector):
+        """Is the test joined to the rest of its condition by this connector only?"""
+        return all(c == connector for c in self.path)
+
+    def is_zero_test(self):
+        return self.right is None or (self.operator in ("==", "!=")
+                                      and bare(self.right) in ("0", "NULL", "nullptr", "0U", "0L", "0UL"))
+
+    def is_null_test(self):
+        return self.right is not None and bare(self.right) in NULL_NAMES
+
+    def key(self):
+        """The same for a test and its opposite, for `a < b` and `b > a`, for `!p` and
+        `p == NULL`: rewriting a check in another style is not a new check."""
+        if self.is_zero_test():
+            return "zero", bare(self.left)
+        left, right = bare(self.left), bare(self.right)
+        if self.operator in ("==", "!="):
+            return "==", *sorted((left, right))
+        return ("<", left, right) if self.operator in ("<", ">=") else ("<", right, left)
+
+
+def atoms(condition):
+    """The single tests of a condition, in order: `a < 0 || !(b && c)` -> a < 0, !b, !c."""
+    found = []
+
+    def visit(node, negated, path):
+        node = strip(node)
+        op = node.child_by_field_name("operator") if node.type in ("binary_expression",
+                                                                   "unary_expression") else None
+        op = text(op) if op is not None else None
+        if op == "!":
+            return visit(node.child_by_field_name("argument"), not negated, path)
+        if op in ("&&", "||"):
+            joined = {"&&": "||", "||": "&&"}[op] if negated else op
+            visit(node.child_by_field_name("left"), negated, (*path, joined))
+            return visit(node.child_by_field_name("right"), negated, (*path, joined))
+        left, right, operator = node, None, "truth"
+        if op in FLIPPED:
+            left, right, operator = node.child_by_field_name("left"), node.child_by_field_name("right"), op
+            if is_literal(strip(left)) and not is_literal(strip(right)):  # `NULL == p`
+                left, right, operator = right, left, FLIPPED[op]
+        found.append(Atom(node, left, NEGATED[operator] if negated else operator, right, path))
+        return None
+
+    if condition.named_child_count or condition.child_count == 0:
+        visit(condition, False, ())
+    return found
+
+
+def declared_pointers(root):
+    """{name: number of stars} of the function's parameters and local variables that are pointers."""
+    names = {}
+    for node in walk(root):
+        depth = 0
+        while node is not None and node.type == "pointer_declarator":
+            node, depth = node.child_by_field_name("declarator"), depth + 1
+        if depth and node is not None and node.type == "identifier":
+            names[text(node)] = max(depth, names.get(text(node), 0))
+    return names
+
+
+def declared_names(root):
+    """Names the function declares itself: its parameters and local variables."""
+    names = set()
+    for node in walk(root):
+        if node.type in ("parameter_declaration", "declaration", "init_declarator", "array_declarator",
+                         "pointer_declarator"):
+            for child in node.children_by_field_name("declarator"):
+                while child is not None and child.type != "identifier":
+                    child = child.child_by_field_name("declarator")
+                if child is not None:
+                    names.add(text(child))
+    return names
 
 
 def terms(condition):
@@ -278,35 +350,52 @@ def is_arithmetic(name):
     return bool(ARITHMETIC_RE.search(name or ""))
 
 
-def only_null_checked(condition, term):
-    """Is the term only compared with NULL in the condition (`p == NULL`, `NULL != p`)? Such a
-    check is about the call that produced p (type I), not about the calls p is passed to."""
-    found = False
-    for n in walk(condition):
-        if norm(text(n)) != term or n.type not in TERM_TYPES:
-            continue
-        parent = n.parent
-        while parent is not None and parent.type == "parenthesized_expression":
-            parent = parent.parent
-        if parent is None or parent.type != "binary_expression" or \
-                text(parent.child_by_field_name("operator")) not in ("==", "!="):
-            return False
-        other = parent.child_by_field_name("right" if parent.child_by_field_name("left") == n or
-                                           n in walk(parent.child_by_field_name("left")) else "left")
-        while other is not None and other.type in ("cast_expression", "parenthesized_expression"):
-            other = other.child_by_field_name("value") or (other.named_children[-1]
-                                                          if other.named_children else None)
-        # `(QuantumInfo *) NULL` is NULL; `n == 0` is a value check, not a null check
-        if other is None or norm(text(other)) not in NULL_NAMES:
-            return False
-        found = True
-    return found
+# Calls that take a size, length or count, where a bad value reads or writes out of bounds.
+SIZED_RE = re.compile(r"alloc|mem(cpy|move|set|ory)|cpy|cat$|copy|read|write|extent|append|resize"
+                      r"|consume|skip|size|length|buf", re.I)
 
 
-def mentions(code, term):
-    """Does the (normalized) code use the term as a whole expression or variable?"""
-    return re.search(r"(?<![\w.>])" + re.escape(term) + r"(?![\w(\[])", code) is not None \
-        or (term.endswith(")") and term in code)
+def takes_size(name):
+    return bool(SIZED_RE.search(name or ""))
+
+
+def is_allocation(name):
+    return bool(re.search(r"alloc|acquire\w*memory", name or "", re.I))
+
+
+# Helpers that test their arguments and return a flag: `overflow2(a, b)`, `IsValidSize(n)`.
+VALIDATOR_RE = re.compile(r"overflow|sanity|valid|illegal|exceed|too_?(big|large|long|many)"
+                          r"|out_?of_?(range|bound)", re.I)
+
+
+def is_validator(name):
+    return bool(VALIDATOR_RE.search(name or ""))
+
+
+# Calls that only tell a size, position or limit: checks compare values with them.
+MEASURE_RE = re.compile(r"(size|length|len|range|limit)$|^tell|tell$", re.I)
+
+
+def is_measure(name):
+    return bool(MEASURE_RE.search(name or ""))
+
+
+# Calls that give something back: their result is not a value that can be wrong.
+RELEASE_RE = re.compile(r"destroy|free|relinquish|release|delete|close", re.I)
+
+
+def is_release(name):
+    return bool(RELEASE_RE.search(name or ""))
+
+
+def is_comparison(name):
+    """strcmp and its like answer a question about their arguments: neither answer is a failure."""
+    return bool(re.search(r"cmp$|compare$", name or "", re.I))
+
+
+def assigned_in(node):
+    """The variables a piece of code sets."""
+    return {a.target for a in assignments(node)}
 
 
 def has_exit(node):
@@ -320,6 +409,12 @@ def has_exit(node):
             return True
         return any(visit(c, in_loop or n.type in LOOPS_AND_SWITCH) for c in n.named_children)
     return visit(node, False)
+
+
+def leaves_function(node):
+    """Does the code leave the function on this path: return, goto or a call that never returns?"""
+    return any(n.type in ("return_statement", "goto_statement")
+               or n.type == "call_expression" and callee(n) in EXIT_CALLS for n in walk(node))
 
 
 def summarize_branch(node):
@@ -421,3 +516,97 @@ def ancestors(node):
     while node is not None:
         yield node
         node = node.parent
+
+
+class Assignment:
+    """A place that gives a variable or field a value. value is None for `n++`, call is the
+    call the value comes from, if it is one, and update marks `n += 2` and `n++`."""
+
+    def __init__(self, node, target, value, update):
+        self.node, self.target, self.value, self.update = node, target, value, update
+        source = strip(value) if value is not None and not update else None
+        self.call = source if source is not None and source.type == "call_expression" else None
+
+
+def assignments(root):
+    """Every assignment, initialised declaration and ++/-- in the code, in order."""
+    found = []
+    for node in walk(root):
+        if node.type == "assignment_expression":
+            operator = text(node.child_by_field_name("operator"))
+            found.append(Assignment(node, bare(node.child_by_field_name("left")),
+                                    node.child_by_field_name("right"), operator != "="))
+        elif node.type == "init_declarator":
+            name = node.child_by_field_name("declarator")
+            while name.child_by_field_name("declarator") is not None:
+                name = name.child_by_field_name("declarator")
+            found.append(Assignment(node, bare(name), node.child_by_field_name("value"), False))
+        elif node.type == "update_expression":
+            found.append(Assignment(node, bare(node.child_by_field_name("argument")), None, True))
+    return found
+
+
+BLOCKS = {"compound_statement", "case_statement"}
+
+
+def reaches(earlier, later):
+    """Can the code at `later` run right after `earlier`, which comes before it in the text? Not if
+    they are in different branches of an if or switch, or the block of earlier leaves first."""
+    above_later = {(a.start_byte, a.end_byte, a.type) for a in ancestors(later)}
+    child = earlier
+    for parent in ancestors(earlier):
+        if (parent.start_byte, parent.end_byte, parent.type) in above_later:
+            if parent.type == "if_statement":
+                alternative = parent.child_by_field_name("alternative")
+                return not (child == parent.child_by_field_name("consequence") and alternative is not None
+                            and alternative.start_byte <= later.start_byte < alternative.end_byte)
+            return child.type != "case_statement"
+        if parent.type in BLOCKS and _block_leaves(child, later):
+            return False
+        child = parent
+    return True
+
+
+def _block_leaves(statement, later):
+    """Does a statement after this one in its block jump somewhere that skips `later`?"""
+    after = statement.next_named_sibling
+    while after is not None:
+        node = after
+        if node.type == "expression_statement" and node.named_child_count:
+            call = node.named_children[0]
+            if call.type == "call_expression" and callee(call) in EXIT_CALLS:
+                return True
+        if node.type in ("return_statement", "goto_statement"):
+            return True
+        if node.type in ("break_statement", "continue_statement"):
+            kinds = LOOPS_AND_SWITCH if node.type == "break_statement" else \
+                LOOPS_AND_SWITCH - {"switch_statement"}
+            left = next((a for a in ancestors(node) if a.type in kinds), None)
+            return left is None or left.start_byte <= later.start_byte < left.end_byte
+        after = after.next_named_sibling
+    return False
+
+
+def operands(node, inside=()):
+    """(value, arithmetic around it) for the values an expression is computed from. Looks through
+    casts, arithmetic and min/max helpers, not into other calls: in `n * 4 + size(p)`, n and
+    size(p) are operands and p is not. An offset in `&buf[n]` counts as an addition."""
+    node = strip(node)
+    if node.type == "binary_expression":
+        op = text(node.child_by_field_name("operator"))
+        for field in ("left", "right"):
+            yield from operands(node.child_by_field_name(field), (*inside, op))
+    elif node.type == "conditional_expression":
+        for field in ("consequence", "alternative"):
+            if node.child_by_field_name(field) is not None:
+                yield from operands(node.child_by_field_name(field), inside)
+    elif node.type == "call_expression" and is_arithmetic(callee_name(node)):
+        for argument in argument_nodes(node):
+            yield from operands(argument, inside)
+    elif node.type == "pointer_expression" and text(node.child_by_field_name("operator")) == "&" \
+            and strip(node.child_by_field_name("argument")).type == "subscript_expression":
+        element = strip(node.child_by_field_name("argument"))
+        yield from operands(element.child_by_field_name("argument"), (*inside, "+"))
+        yield from operands(element.child_by_field_name("index"), (*inside, "+"))
+    else:
+        yield node, inside
