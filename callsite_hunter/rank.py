@@ -19,12 +19,13 @@ import re
 from collections import Counter, defaultdict
 
 from . import bench
+from .harm import HIGH, LOW, MEDIUM, Harm
 
 CONFIDENCE_Z = 1.96  # 95%
 SHOWN_PER_CALLEE = 5  # the first 50 places are shared by at least ten callees
 
 # What moves a finding out of the normal order, best first
-SEEN, UNCHECKED, DOUBTFUL, BROKEN_RULE, DISMISSED = range(5)
+SEEN, HARMFUL, UNCHECKED, DOUBTFUL, HARMLESS, BROKEN_RULE, DISMISSED = range(7)
 DECIDED = {"real": SEEN, "vulnerability": SEEN, "bug": SEEN,
            "guarded": DISMISSED, "harmless": DISMISSED, "ignore": DISMISSED}
 
@@ -56,7 +57,9 @@ def load(workspace):
     targets = fuzzing_results(findings, _load(workspace.verify_dir / "targets.json", []))
     failed = failed_rules(_load(workspace.dir / "bench" / "gate.json", []),
                           _load(workspace.select_dir / "patterns.json", []))
+    harm = Harm(scan / "src")
     for number, finding in enumerate(findings, 1):
+        finding["harm"], finding["harm_reason"] = harm.of(finding)
         finding.update(project=workspace.project.name, finding=number, fuzzing=targets.get(number))
         finding["error_seen"] = (finding["fuzzing"] or {}).get("verdict") == "memory-error"
         measure(finding, counts, failed)
@@ -161,7 +164,12 @@ def _tier(finding):
         return SEEN
     if finding.get("rule_failed"):
         return BROKEN_RULE
-    return DOUBTFUL if doubtful(finding) else UNCHECKED
+    harm = finding.get("harm", MEDIUM)
+    if harm == LOW:
+        return HARMLESS
+    if doubtful(finding):
+        return DOUBTFUL
+    return HARMFUL if harm == HIGH else UNCHECKED
 
 
 def _rounds(groups):
@@ -201,6 +209,10 @@ def reason(finding):
         text = f"held back: the rule fails on its own fix; {text}"
     if doubtful(finding):
         text += "; a check is there but may not be enough"
+    if finding.get("harm_reason"):
+        text += f"; {finding['harm_reason']}"
+    if finding.get("built_if"):
+        text += f"; only built under `{' / '.join(finding['built_if'])}`"
     if finding["context"]:
         text += f"; {finding['context']} code"
     if finding["group_size"] > 1:

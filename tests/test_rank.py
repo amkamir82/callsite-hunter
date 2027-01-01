@@ -92,6 +92,14 @@ class OrderTest(unittest.TestCase):
                  finding("c", 3, .8, rule_failed=True)]
         self.assertEqual(self.lines(found), [2, 1, 3])
 
+    def test_harm_moves_a_finding(self):
+        found = [finding("a", 1, .9, harm="low", harm_reason="nothing uses the result"),
+                 finding("b", 2, .8, verdict="weak", harm="high"), finding("c", 3, .7, harm="medium"),
+                 finding("d", 4, .6, harm="high"), finding("e", 5, .9, harm="high", rule_failed=True)]
+        ranked = rank.order(found)
+        self.assertEqual([f["line"] for f in ranked], [4, 3, 2, 1, 5])
+        self.assertIn("nothing uses the result", ranked[3]["reason"])
+
     def test_errors_and_decisions_move_a_finding(self):
         found = [finding("a", 1, .9, decision="harmless"), finding("b", 2, .8, rule_failed=True),
                  finding("c", 3, .7), finding("d", 4, .6, decision="unclear"),
