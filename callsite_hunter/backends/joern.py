@@ -96,9 +96,9 @@ CONST_RE = re.compile(r"^[ \t]*static[ \t]+const[ \t]+[\w \t]+?[ \t](\w+)[ \t]*=
 
 # `UINT64_C(5)`, `MY_LITERAL_LL(5)`: macros that only add a suffix to a number
 LITERAL_RE = re.compile(r"\b(?:U?INT(?:\d+|MAX)_C|\w*LITERAL\w*)\((\w+)\)")
-# limits.h and stdint.h on the 64-bit platform the type sizes are for
-TYPE_LIMITS = {"EOF": -1, "SIZE_MAX": 2 ** 64 - 1, "SSIZE_MAX": 2 ** 63 - 1, "INT_MAX": 2 ** 31 - 1,
-               "INT_MIN": -2 ** 31, "UINT_MAX": 2 ** 32 - 1, "LONG_MAX": 2 ** 63 - 1,
+# stdio.h, limits.h and stdint.h on the 64-bit platform the type sizes are for
+TYPE_LIMITS = {"NULL": 0, "EOF": -1, "SIZE_MAX": 2 ** 64 - 1, "SSIZE_MAX": 2 ** 63 - 1,
+               "INT_MAX": 2 ** 31 - 1, "INT_MIN": -2 ** 31, "UINT_MAX": 2 ** 32 - 1, "LONG_MAX": 2 ** 63 - 1,
                "ULONG_MAX": 2 ** 64 - 1, "INT32_MAX": 2 ** 31 - 1, "UINT32_MAX": 2 ** 32 - 1,
                "INT64_MAX": 2 ** 63 - 1, "UINT64_MAX": 2 ** 64 - 1}
 

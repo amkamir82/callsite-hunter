@@ -232,18 +232,19 @@ def _deviance(sites, pattern, counts):
     """Bugs are deviant behaviour (Engler et al., SOSP 2001): a rule the fix teaches is a rule
     for this callee only if most of its call sites follow it. When most break it, the fix was
     about something specific to its own site, and the other "findings" are not deviations.
-    A site with a guard we can't judge counts as following: somebody saw the need for one."""
+    Sites with a guard we can't judge count for neither side: they may follow another rule."""
     own = [s for s in sites if s["pattern"] == pattern["id"]]
     unsure = [s for s in own if s["verdict"] == "weak" and s.get("guard_status") == "unknown"]
     deviants = [s for s in own if s["verdict"] in ("finding", "weak") and s not in unsure]
-    follow, broken = counts["ok"] + len(unsure), len(deviants)
-    if broken < MIN_DEVIANTS or follow + broken < MIN_JUDGED or follow >= broken:
+    follow, broken = counts["ok"], len(deviants)
+    if broken < MIN_DEVIANTS or follow + broken + len(unsure) < MIN_JUDGED or follow >= broken:
         return
     for site in deviants + unsure:
         site["original"] = {"verdict": site["verdict"], "status": site["status"]}
         site.update(verdict="skip", status="not-a-rule",
-                    detail=f"only {follow} of {follow + broken} call sites follow this "
-                           f"rule, so missing it is not a deviation here ({site.get('detail', '')})")
+                    detail=f"only {follow} of {follow + broken} call sites follow this rule"
+                           + (f" ({len(unsure)} more can't be judged)" if unsure else "")
+                           + f", so missing it is not a deviation here ({site.get('detail', '')})")
     counts["skip"] += broken + len(unsure)
     counts["finding"] = counts["weak"] = 0
 
