@@ -338,7 +338,7 @@ def judge(version, file, place, rule):
         return {"verdict": "missing", "status": "not-in-source"}
     found = find_call(version, file, place)
     if found is None:
-        return {"verdict": "missing", "status": "not-in-graph", "line": place.line}
+        return {"verdict": "missing", "status": "not-in-graph", "line": place.line, "code": place.text}
     result = version.check(*found, rule)
     return {"verdict": result["verdict"], "status": result["status"], "line": place.line,
             "code": place.text, "detail": result.get("detail", "")}

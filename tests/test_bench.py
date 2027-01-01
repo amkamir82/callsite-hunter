@@ -155,6 +155,8 @@ class GateTest(unittest.TestCase):
         versions["before"].methods.clear()
         row = bench.gate_rule(RULE, places("read_it(b, n);", CHECKED), versions, "a.c")
         self.assertEqual((row["outcome"], row["reason"]), ("untested", "site not found before: not-in-graph"))
+        found = gate("read_it(b, n);", CHECKED)
+        self.assertEqual(bench.rule_key(row), bench.rule_key(found))  # compare() sees the same rule
 
     def test_a_missing_site_does_not_hide_a_judged_one(self):
         call = {"line": 3, "text": "read_it(b, n)"}
