@@ -30,7 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import constants, csyntax, git, graph, match
+from . import constants, csyntax, git, graph, match, scan, values
 from . import select as select_stage
 from .backends import joern
 
@@ -163,16 +163,17 @@ class Version:
     """The graph of a fix's changed functions, and what they call, on one side of the fix."""
     methods: list
     exits: set
+    pointers: dict = None  # struct member -> functions assigned to it
 
     def __post_init__(self):
-        self.definitions = {}
-        for m in self.methods:  # as in the scan: of several definitions the biggest counts
+        self.definitions = scan.Definitions(self.pointers)
+        for m in self.methods:
             m.exits = self.exits
-            if m.name not in self.definitions or len(m.nodes) > len(self.definitions[m.name].nodes):
-                self.definitions[m.name] = m
+            self.definitions.add(m)
 
     def check(self, m, call, rule):
-        return dict(match.check(m, call, rule, self.definitions.get(rule["callee"]), self.definitions.get))
+        return dict(match.check(m, call, rule, self.definitions(rule["callee"]),
+                                self.definitions))
 
 
 def _sha(*parts):
@@ -206,7 +207,7 @@ class Graphs:
         out = self.folder / f"{commit[:12]}-{key}"
         facts, exported = out / "facts.json", out / "graph.jsonl"
         facts_key = _sha(Path(csyntax.__file__).read_bytes(), Path(constants.__file__).read_bytes(),
-                         Path(joern.__file__).read_bytes())
+                         Path(joern.__file__).read_bytes(), Path(values.__file__).read_bytes())
         graph_key = _sha(joern.EXPORT_SCRIPT.read_bytes())
         stored = json.loads(facts.read_text()) if facts.exists() else {}
         graph_ok = stored.get("graph_key") == graph_key and exported.exists()
@@ -218,13 +219,16 @@ class Graphs:
                 stored = {"commit": commit, "file": file, "context": self.context, "facts_key": facts_key,
                           "graph_key": graph_key, "exits": csyntax.exit_names(src),
                           "constants": joern.constant_macros(src)}
+                types = values.read_types(src)
+                stored.update(types=types.to_json(), pointers={
+                    k: sorted(v) for k, v in scan.pointer_targets(src, types.returns).items()})
                 if not graph_ok:
                     self._export(src, Path(tmp), exported, file, functions)
             facts.write_text(json.dumps(stored) + "\n")
-        methods = graph.load(exported)
+        methods, types = graph.load(exported), values.Types.from_json(stored["types"])
         for m in methods:
-            m.constants = stored["constants"]
-        return Version(methods, set(stored["exits"]) | csyntax.DEFAULT_EXITS)
+            m.constants, m.types = stored["constants"], types
+        return Version(methods, set(stored["exits"]) | csyntax.DEFAULT_EXITS, stored["pointers"])
 
     def _export(self, src, tmp, exported, file, functions):
         tree = SourceTree(src)

@@ -74,6 +74,18 @@ class Types:
         self.private = {}  # static functions only ever called by name -> number of calls
         self.readers = set()  # functions that only take const pointers: asking twice is the same
 
+    def to_json(self):
+        return {"typedefs": self.typedefs, "fields": {k: sorted(v) for k, v in self.fields.items()},
+                "returns": self.returns, "private": self.private, "readers": sorted(self.readers)}
+
+    @classmethod
+    def from_json(cls, data):
+        types = cls()
+        types.typedefs, types.returns, types.private = data["typedefs"], data["returns"], data["private"]
+        types.fields = {k: set(v) for k, v in data["fields"].items()}
+        types.readers = set(data["readers"])
+        return types
+
     def resolve(self, name):
         """The basic type a type name stands for, or None (structs, pointers, unknown)."""
         name = _plain(name)

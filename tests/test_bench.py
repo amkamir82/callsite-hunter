@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from callsite_hunter import bench, csyntax, graph
+from callsite_hunter import bench, csyntax, graph, values
 from callsite_hunter.backends import joern
 from callsite_hunter.workspace import Project, Workspace
 
@@ -307,6 +307,15 @@ class RunTest(unittest.TestCase):
         script.write_text("changed")
         with mock.patch.object(joern, "EXPORT_SCRIPT", script):
             self.assertEqual(self.run_bench()[2], 4)
+
+
+class TypesTest(unittest.TestCase):
+    def test_types_survive_being_stored(self):
+        types = values.Types()
+        values.add_types(types, "typedef unsigned int u32; struct a { u32 n; }; u32 size(const char *p);")
+        stored = values.Types.from_json(json.loads(json.dumps(types.to_json())))
+        self.assertEqual(vars(stored), vars(types))
+        self.assertEqual(stored.resolve("u32"), types.resolve("unsigned int"))
 
 
 if __name__ == "__main__":
