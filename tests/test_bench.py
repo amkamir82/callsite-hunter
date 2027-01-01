@@ -119,6 +119,10 @@ class PlaceTest(unittest.TestCase):
         second = bench.find_call(m, "a.c", bench.Place(3, "read_it(b, n)", "read_it", 1))
         self.assertNotEqual(first[1], second[1])
 
+    def test_function_code_with_leading_empty_lines(self):
+        self.assertEqual(bench._offset("int a;\nint b;\nint f(void);\n", "int f(void);\n"), 2)
+        self.assertEqual(bench._offset("int a;\nint b;\nint f(void);\n", "\n\nint f(void);\n"), 0)
+
     def test_missing_call(self):
         self.assertEqual(places("other(b);", CHECKED), [("load", None, bench.Place(3, "read_it(b, n)",
                                                                                    "read_it"))])
@@ -155,6 +159,8 @@ class GateTest(unittest.TestCase):
         versions["before"].methods.clear()
         row = bench.gate_rule(RULE, places("read_it(b, n);", CHECKED), versions, "a.c")
         self.assertEqual((row["outcome"], row["reason"]), ("untested", "site not found before: not-in-graph"))
+        found = gate("read_it(b, n);", CHECKED)
+        self.assertEqual(bench.rule_key(row), bench.rule_key(found))  # compare() sees the same rule
 
     def test_a_missing_site_does_not_hide_a_judged_one(self):
         call = {"line": 3, "text": "read_it(b, n)"}

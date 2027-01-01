@@ -48,11 +48,13 @@ def _run(args, cwd, log_path):
 
 SOURCE_SUFFIXES = {".c", ".h", ".cc", ".cpp", ".cxx", ".hh", ".hpp", ".hxx"}
 CONDITIONAL_RE = re.compile(r"^\s*#\s*(?:if|ifdef|ifndef|elif)\b(.*)$", re.MULTILINE)
-FEATURE_RE = re.compile(r"\b(?:HAVE|ENABLE|USE|WITH)_[A-Z0-9_]+\b")
+FEATURE_RE = re.compile(r"\b(?:HAVE|ENABLE|USE|WITH)_[A-Z0-9_]+\b"
+                        r"|\b[A-Z][A-Z0-9_]*_(?:DELEGATE|SUPPORT|SUPPORTED)\b")
+PLATFORM_RE = re.compile(r"WIN(?:32|64|DOWS|GDI)|CYGWIN|MINGW|MACOS|APPLE|ANDROID|VMS")
 
 
 def feature_flags(src_dir):
-    """Feature macros the code tests (`#if HAVE_LIBZ`, `#ifdef ENABLE_GD_FORMATS`, ...).
+    """Feature macros the code tests (`#if HAVE_LIBZ`, `#ifdef PNG_DELEGATE`, ...).
 
     Without a build there is no config.h, so these are all undefined and the code they guard
     is dropped. Defining them all analyses every optional feature. Platform switches such as
@@ -62,7 +64,7 @@ def feature_flags(src_dir):
     for path in src_dir.rglob("*"):
         if path.suffix.lower() in SOURCE_SUFFIXES and path.is_file():
             for condition in CONDITIONAL_RE.findall(path.read_text(errors="replace")):
-                flags |= set(FEATURE_RE.findall(condition))
+                flags |= {f for f in FEATURE_RE.findall(condition) if not PLATFORM_RE.search(f)}
     return sorted(flags)
 
 

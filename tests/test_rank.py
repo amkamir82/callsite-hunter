@@ -3,7 +3,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from callsite_hunter import rank
+from callsite_hunter import bench, rank
 from callsite_hunter.workspace import Project, Workspace
 
 
@@ -44,14 +44,17 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(rank.fuzzing_results(found, targets), {2: targets[0]})
 
     def test_rules_the_benchmark_failed(self):
-        def row(rule, ok, reason, callee="get"):
-            return {"rule": rule, "cve": "P", "type": "I", "callee": callee, "pass": ok, "reason": reason}
+        rules = [{"id": f"P#{n}", "cve": "P", "type": "I", "callee": f"get{n}"} for n in range(1, 6)]
 
-        gate = [row("P#1", False, "ok before: guarded"), row("P#2", True, "pass"),
-                row("P#3", False, "site not found before: not-in-graph"),
-                row("P#4", False, "ok before: guarded", "put")]  # number 4 is another rule by now
-        patterns = [{"id": f"P#{n}", "cve": "P", "type": "I", "callee": "get"} for n in range(1, 6)]
-        self.assertEqual(rank.failed_rules(gate, patterns), {"P#1"})
+        def row(n, outcome, reason):
+            return {"rule": f"P#{n}", "rule_hash": bench.rule_hash(rules[n - 1]), "outcome": outcome,
+                    "reason": reason}
+
+        gate = [row(1, "fail", "ok before: guarded"), row(2, "pass", "pass"),
+                row(3, "untested", "site not found before: not-in-graph"),
+                row(4, "fail", "ok before: guarded"), row(5, "fail", "still flagged after: unchecked")]
+        rules[3]["callee"] = "put"  # number 4 was learned differently since
+        self.assertEqual(rank.failed_rules(gate, rules), {"P#1"})
 
     def test_insufficient_checks_among_the_other_calls(self):
         # for a call without any check, a caller with a doubtful check still shows that one is usual
