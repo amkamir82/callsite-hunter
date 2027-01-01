@@ -376,7 +376,7 @@ def _check_stored(m, call, assignment, pattern, root=None):
             verdicts.append(_compare(m, call, use, cond[1], pattern, variable=var))
     ok = [v for v in verdicts if v["verdict"] == "ok"]
     if ok:
-        early = _used_before_check(m, assignment, uses, var, pattern)
+        early = _used_before_check(m, assignment, var, pattern)
         if early is not None:
             return Verdict("finding", "stored-unchecked", variable=var, guard_status="none",
                            detail=f"{var} is checked, but `{m.code(_statement_of(m, early))[:80]}` (line "
@@ -405,13 +405,14 @@ def _check_stored(m, call, assignment, pattern, root=None):
                    detail=f"stored in {var} and used without a check")
 
 
-def _used_before_check(m, assignment, uses, var, pattern):
+def _used_before_check(m, assignment, var, pattern):
     """A use of a pointer that may be NULL, reached from the assignment past every test of it. In a
     loop the test may only come in the next round."""
     want = rules.result_requirement(pattern, m.constants)
     if want is None or want.operator != "==" or want.number != 0 or "NULL" not in want.text:
         return None
-    nodes = _value_nodes(m, uses, var)
+    # by name: Joern's data flow misses some uses of fields
+    nodes = [n for n in m.nodes if is_term(m, n) and norm(m.code(n)) == var]
     tests = {p for u in nodes for found in [m.enclosing_condition(u)] if found
              for p in branch_points(m, found[1])}
     region, stack = set(), list(m.succ.get(assignment, []))
@@ -420,7 +421,8 @@ def _used_before_check(m, assignment, uses, var, pattern):
         if node in region or node in tests:
             continue
         region.add(node)
-        stack.extend(m.succ.get(node, []))
+        if m.node(node).get("name") != ASSIGNMENT or norm(m.code(m.arguments(node)[0])) != var:
+            stack.extend(m.succ.get(node, []))
     for use in nodes:
         parent, child = m.value_parent(use)
         if m.enclosing_condition(use) is None and m.cfg_node(use) in region and parent is not None \
@@ -429,8 +431,6 @@ def _used_before_check(m, assignment, uses, var, pattern):
                     and m.arguments(parent)[0] == child):
             return use
     return None
-
-
 
 
 def _value_nodes(m, uses, var):

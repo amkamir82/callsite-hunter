@@ -63,7 +63,8 @@ class MatchTest(unittest.TestCase):
                                             "fill", "get", "store_limit", "store_same", "store_null",
                                             "store_by_pointer", "grid", "roomy", "too_large",
                                             "too_large_loose", "reserve", "memcpy", "read_count", "read_char",
-                                            "make_box", "small_only", "one_unknown", "in_table", "shared_function"],
+                                            "make_box", "small_only", "one_unknown", "in_table",
+                                            "shared_function"],
                      cls.tmp / "graph.jsonl", cls.tmp / "joern.log")
         cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.jsonl")}
         constants = joern.constant_macros(src)
