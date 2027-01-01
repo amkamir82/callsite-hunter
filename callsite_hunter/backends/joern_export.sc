@@ -59,10 +59,15 @@ def exportCallGraph(outFile: String) = {
   // `data` in `return data;` inside a C++ method is the member, not the function `data()`
   val members = cpg.member.name.toSet
   val cxx = """.*\.(cc|cpp|cxx|hh|hpp|hxx)$"""
+  // Only m's own code: the syntax tree of a file's <global> method holds every function of the
+  // file. Joern also puts a reference to each function where it is defined, straight in the
+  // file's block; a real use of a function's address is part of an expression or initializer.
   def refsOf(m: Method) = {
-    val ids = m.ast.isIdentifier.filter(_.refOut.isEmpty).name.l
+    val ids = m.ast.isIdentifier.filter(i => i.refOut.isEmpty && i.method.id == m.id).name.l
       .filterNot(n => m.filename.matches(cxx) && members.contains(n))
-    (ids ++ m.ast.isMethodRef.methodFullName.l).filter(defined.contains)
+    val refs = m.ast.isMethodRef.filter(r => r.method.id == m.id)
+      .filterNot(r => m.name == "<global>" && r.astParent.isInstanceOf[Block]).methodFullName.l
+    (ids ++ refs).filter(defined.contains)
   }
   // tables of function pointers in global initializers (`Modules[] = {{"AAI", RegisterAAIImage}}`)
   // belong to no function: count them for every function of the same file, which reads them
