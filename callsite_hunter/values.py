@@ -12,6 +12,7 @@ look at, and comparisons of two variables are only followed for differences (`a 
 """
 
 import re
+from contextlib import contextmanager
 
 from . import csyntax as cs
 from .constants import evaluate
@@ -38,6 +39,7 @@ FIELDS = {OP + "fieldAccess": ".", OP + "indirectFieldAccess": "->"}
 ELEMENTS = {OP + "indexAccess", OP + "indirectIndexAccess", INDIRECTION}
 ANYTHING = (-(2 ** 63), 2 ** 64 - 1)
 MAX_DEPTH = 6
+MAX_STEPS = 4000  # work per question; past it the answer is "unknown", never "safe"
 
 # ---------------------------------------------------------------- types
 
@@ -202,12 +204,14 @@ class Values:
         self.m, self.types = m, getattr(m, "types", None) or Types()
         self.lookup = lookup
         self._text, self._regions = {}, {}
+        self._facts, self._outcomes, self._copies = {}, {}, None  # remembered answers
         self._busy, self._helper_calls, self._wrapped = set(), None, False
         self._declared = {p["name"]: p.get("type") for p in m.parameters}
         for n in m.nodes.values():
             if n["label"] in ("LOCAL", "IDENTIFIER") and n.get("name") and \
                     n.get("type") not in (None, "ANY"):
                 self._declared.setdefault(n["name"], n["type"])
+        self._level, self._steps = 0, 0
         self._writes = self._find_writes()
         self._points = self._find_points()
 
@@ -393,16 +397,26 @@ class Values:
 
     def facts(self, nid, target, write, region):
         """Facts about the value of nid at target on every path from this write of it."""
-        found, text = [], self.text(nid)
-        for point, root in self._points.get(text, ()):
-            truth = self._outcome(point, root, target, region, write)
-            if truth is not None:
-                found += [f for f in self.facts_of(point, truth) if self.text(f.left) == text]
-        return found
+        text = self.text(nid)
+        key = (text, target, write, id(region))  # regions are kept, so their ids stay unique
+        if key not in self._facts:
+            found = []
+            for point, root in self._points.get(text, ()):
+                truth = self._outcome(point, root, target, region, write)
+                if truth is not None:
+                    found += [f for f in self.facts_of(point, truth) if self.text(f.left) == text]
+            self._facts[key] = found
+        return self._facts[key]
 
     def _outcome(self, point, root, target, region, write):
         """The outcome the branch must have had when control is at target and the value is still
         the one written, or None if the branch can be avoided or doesn't decide."""
+        key = (point, root, target, id(region), write)
+        if key not in self._outcomes:
+            self._outcomes[key] = self._find_outcome(point, root, target, region, write)
+        return self._outcomes[key]
+
+    def _find_outcome(self, point, root, target, region, write):
         m = self.m
         if point not in region or point == target:
             return None
@@ -450,6 +464,22 @@ class Values:
         """(lowest, highest) value of the expression when control is at this CFG node."""
         if nid == 0:
             return 0, 0
+        with self._question():
+            if self._steps > MAX_STEPS:
+                return self.limits(nid) or ANYTHING
+            return self._find_range(nid, at, depth)
+
+    @contextmanager
+    def _question(self):
+        """Count the work for a question from outside, with everything it leads to."""
+        self._steps = self._steps + 1 if self._level else 0
+        self._level += 1
+        try:
+            yield
+        finally:
+            self._level -= 1
+
+    def _find_range(self, nid, at, depth):
         m = self.m
         value = m.constant_value(nid)
         if value is not None:
@@ -613,6 +643,10 @@ class Values:
     def excluded(self, nid, at, failure, depth=0, write=None):
         """Is it shown that `nid operator bound` can't hold when control is at this node? With
         write, only for the value that this CFG node wrote."""
+        with self._question():
+            return self._steps <= MAX_STEPS and self._is_excluded(nid, at, failure, depth, write)
+
+    def _is_excluded(self, nid, at, failure, depth, write):
         if depth > MAX_DEPTH:
             return False
         if write is not None:
@@ -721,14 +755,16 @@ class Values:
     def _copy_excluded(self, nid, at, failure, region, depth):
         """An earlier variable holds the same value: `n = a * b; if (n > MAX) return; f(a * b)`."""
         m, text = self.m, self.text(nid)
-        for place, writes in self._writes.items():
-            for write in writes:
-                args = m.arguments(write)
-                if (write in region and m.node(write).get("name") == ASSIGNMENT
-                        and self.text(args[1]) == text and place != text and m.dominates(write, at)
-                        and self._region(at, self.places(args[0]))[1] == {write}
-                        and self.excluded(args[0], at, failure, depth + 2)):
-                    return True
+        if self._copies is None:  # value text -> the assignments that store it
+            self._copies = {}
+            for write in m.calls(ASSIGNMENT):
+                self._copies.setdefault(self.text(m.arguments(write)[1]), []).append(write)
+        for write in self._copies.get(text, ()):
+            target = m.arguments(write)[0]
+            if (write in region and self.text(target) != text and m.dominates(write, at)
+                    and self._region(at, self.places(target))[1] == {write}
+                    and self.excluded(target, at, failure, depth + 2)):
+                return True
         return False
 
     def _rules_out(self, fact, failure):

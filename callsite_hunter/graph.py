@@ -120,6 +120,7 @@ class Method:
         self._dom = None
         self.types = None  # the project's declared types (values.Types), set by the scan
         self.values = None  # what values.py worked out about this function
+        self.branch_points, self.tested = None, {}  # match.py's answers about its conditions
 
     # ---- syntax ----
 
@@ -292,13 +293,13 @@ class Method:
         return nid
 
     def dominators(self):
-        """node -> set of nodes on every path from the function's entry to it."""
+        """Which nodes are on every path from the function's entry to which others."""
         if self._dom is None:
             self._dom = _dominators(self.entry, self.succ, self.pred)
         return self._dom
 
     def dominates(self, a, b):
-        return a in self.dominators().get(b, ())
+        return self.dominators().dominates(a, b)
 
     def reachable(self, start):
         seen, stack = set(), list(self.succ.get(start, []))
@@ -314,8 +315,33 @@ class Method:
         return self.succ.get(self.cfg_node(condition_root), [])
 
 
+class Dominators:
+    """The dominator tree. a dominates b if b is in a's subtree, which a numbering of the tree
+    tells at once; sets of dominators would take quadratic space in long functions."""
+
+    def __init__(self, entry, order, idom):
+        kids = {}
+        self.depth = {entry: 0}  # how many nodes dominate a node, itself not counted
+        for node in order[1:]:  # a node's immediate dominator comes before it in this order
+            kids.setdefault(idom[node], []).append(node)
+            self.depth[node] = self.depth[idom[node]] + 1
+        self._first, self._last, stack = {}, {}, [(entry, False)]
+        while stack:
+            node, done = stack.pop()
+            if done:
+                self._last[node] = len(self._first)
+                continue
+            self._first[node] = len(self._first)
+            stack.append((node, True))
+            stack.extend((k, False) for k in kids.get(node, []))
+
+    def dominates(self, a, b):
+        return a in self._first and b in self._first and \
+            self._first[a] <= self._first[b] < self._last[a]
+
+
 def _dominators(entry, succ, pred):
-    """Iterative dominator sets (Cooper, Harvey and Kennedy), over nodes reachable from entry."""
+    """Iterative dominators (Cooper, Harvey and Kennedy), over nodes reachable from entry."""
     order, seen, stack = [], set(), [(entry, iter(succ.get(entry, [])))]
     seen.add(entry)
     while stack:  # reverse postorder via iterative DFS
@@ -352,14 +378,7 @@ def _dominators(entry, succ, pred):
             if idom.get(node) != new:
                 idom[node] = new
                 changed = True
-    dom = {}
-    for node in order:
-        chain, n = {node}, node
-        while idom.get(n, n) != n:
-            n = idom[n]
-            chain.add(n)
-        dom[node] = chain
-    return dom
+    return Dominators(entry, order, idom)
 
 
 def iterate(path):

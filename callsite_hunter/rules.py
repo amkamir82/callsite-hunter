@@ -7,6 +7,7 @@ list of simple comparisons gives no requirement; then no guard can be shown to b
 """
 
 import re
+from functools import lru_cache
 
 from . import csyntax as cs
 from .values import NEGATED, SWAPPED, Failure, number
@@ -113,6 +114,7 @@ def _from_field(entry, constants):
                        bound.get("text") or "")
 
 
+@lru_cache(maxsize=4096)
 def _parse_condition(text):
     text = text.strip()
     text += ")" * (text.count("(") - text.count(")"))

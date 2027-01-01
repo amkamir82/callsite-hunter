@@ -7,6 +7,7 @@ import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from callsite_hunter import csyntax, graph, match, rules, scan, values
 from callsite_hunter.backends import joern
@@ -182,6 +183,17 @@ class MatchTest(unittest.TestCase):
         m = self.methods["macro_call"]
         [call] = m.calls("FILL_FROM")
         self.assertEqual([graph.bare(m.code(a)) for a in m.arguments(call)], ["0", "b", "n"])
+
+    def test_out_of_work_means_unknown_not_safe(self):
+        for m in self.methods.values():
+            m.values = None
+        with mock.patch.object(values, "MAX_STEPS", -1):
+            safe = [name for name, m in self.methods.items() for call in m.calls("fill")
+                    if match.check(m, call, TOO_LARGE, None, self.definitions).get("handled_by")]
+            zero = values.Values(next(iter(self.methods.values()))).range(0, 1)
+        for m in self.methods.values():
+            m.values = None
+        self.assertEqual((safe, zero), ([], (0, 0)))
 
     def test_helpers(self):
         self.assertGuard("helper_enough", TOO_LARGE, "ok", "sufficient")

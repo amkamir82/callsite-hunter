@@ -54,6 +54,12 @@ HELPER_RE = re.compile(r"overflow|check|valid|limit|range|bound|exceed|fits?(_|$
 def tested_terms(m, nid):
     """The terms a condition asks about. `malloc(n) == NULL` tests what malloc returned, not n;
     `overflows(n, 4)` does test n."""
+    if nid not in m.tested:
+        m.tested[nid] = frozenset(_find_tested_terms(m, nid))
+    return m.tested[nid]
+
+
+def _find_tested_terms(m, nid):
     found, stack = set(), [nid]
     while stack:
         d = stack.pop()
@@ -144,9 +150,9 @@ def branch_points(m, condition_root):
 
 def all_branch_points(m):
     """(branch node, condition root) for every condition in the function."""
-    for root in m.condition_of:
-        for point in branch_points(m, root):
-            yield point, root
+    if m.branch_points is None:
+        m.branch_points = [(p, root) for root in m.condition_of for p in branch_points(m, root)]
+    return m.branch_points
 
 
 def guards(m, point, target):
@@ -1035,11 +1041,11 @@ def _fix_repeated(m, target, pattern, critical):
     for root, ctrl in m.condition_of.items():
         points = branch_points(m, root)
         if m.node(ctrl).get("control") != "IF" or not points or \
-                not m.dominates(min(points, key=lambda p: len(m.dominators().get(p, ()))), target) or \
+                not m.dominates(min(points, key=lambda p: m.dominators().depth.get(p, -1)), target) or \
                 not rules.same_check(pattern, critical, m.code(root)):
             continue
         in_body = any(a == ctrl for a in m.ancestors(target))
-        last = max(points, key=lambda p: len(m.dominators().get(p, ())))
+        last = max(points, key=lambda p: m.dominators().depth.get(p, -1))
         taken = values.of(m).truth_edge(last, root)
         if in_body == inside and (inside or not _reaches(m, taken, target, avoid=last)):
             return _shown(m, root)
