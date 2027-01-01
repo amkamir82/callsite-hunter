@@ -158,6 +158,9 @@ def build(verify_dir, harnesses, log_path, jobs=4, focus=None):
 
     harnesses: {name: path of the harness source, relative to verify_dir}
     focus: function names to instrument for coverage (AFL++ allowlist), or None for all
+
+    Returns the names of the harnesses that were built. One that does not compile is left out,
+    since others may reach the same findings; the library itself must build.
     """
     recipe = verify_dir / "recipe.sh"
     if not recipe.exists():
@@ -166,6 +169,9 @@ def build(verify_dir, harnesses, log_path, jobs=4, focus=None):
     if focus:
         (verify_dir / "allowlist.txt").write_text("".join(f"fun: {f}\n" for f in sorted(focus)))
         allow = "export AFL_LLVM_ALLOWLIST=/work/allowlist.txt"
+    for name in harnesses:  # so that a program of an earlier run is not taken for a new one
+        for suffix in ("", ".cmplog"):
+            (verify_dir / "bin" / f"{name}{suffix}").unlink(missing_ok=True)
     parts = ["mkdir -p bin"]
     for variant, env in VARIANTS.items():
         suffix = "" if variant == "asan" else ".cmplog"
@@ -175,7 +181,8 @@ def build(verify_dir, harnesses, log_path, jobs=4, focus=None):
             link.append(f'"$CC" $CFLAGS -fsanitize=fuzzer {includes} $(find "$BUILD" -name "*.h" '
                         f'-printf "-I%h\\n" | sort -u) {shlex.quote(str(path))} '
                         f'-Wl,--start-group $(find "$BUILD" -name "*.a") -Wl,--end-group '
-                        f'-Wl,--as-needed {LIBS} -o bin/{name}{suffix}')
+                        f'-Wl,--as-needed {LIBS} -o bin/{name}{suffix} '
+                        f'|| echo "harness {name} does not build"')
         parts.append(f'( {env}; {allow}\n'
                      f'  export CC=afl-clang-fast CXX=afl-clang-fast++ CFLAGS="{CFLAGS}" CXXFLAGS="{CFLAGS}" '
                      f'JOBS={jobs} '
@@ -183,6 +190,10 @@ def build(verify_dir, harnesses, log_path, jobs=4, focus=None):
                      f'  rm -rf "$BUILD" && mkdir -p "$BUILD"\n'
                      f'  bash -euo pipefail recipe.sh\n  ' + "\n  ".join(link) + "\n)")
     run(verify_dir, "\n".join(parts), log_path, cpus=jobs)
+    built = {n for n in harnesses if all((verify_dir / "bin" / f"{n}{s}").exists() for s in ("", ".cmplog"))}
+    for name in sorted(set(harnesses) - built):
+        log.warning("Harness %s does not build; see %s", name, log_path)
+    return built
 
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+"([^"]+)"', re.M)
@@ -211,81 +222,191 @@ def harness_includes(verify_dir, harness):
 
 # ---------------------------------------------------------------- fuzz and replay
 
-FUZZ_ENV = ("AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 "
-            "AFL_NO_AFFINITY=1 "
-            "ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:abort_on_error=1:symbolize=0 "
-            "UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1")
+AFL_ENV = ("AFL_NO_UI=1 AFL_SKIP_CPUFREQ=1 AFL_I_DONT_CARE_ABOUT_MISSING_CRASHES=1 "
+           "AFL_NO_AFFINITY=1")
+
+
+def sanitizer_env(jobs, symbols=False):
+    """The sanitizer options and memory limits of every run, fuzzing and replay alike: a crash
+    that needs a failed allocation is only seen again under the limit that made it fail. A failed
+    allocation returns NULL, as it would without sanitizers, so code that checks it carries on
+    and code that doesn't crashes. symbols only changes how a report is printed."""
+    limit = instance_memory_mb(jobs)
+    asan = (f"detect_leaks=0:allocator_may_return_null=1:abort_on_error=1:symbolize={int(symbols)}:"
+            f"hard_rss_limit_mb={limit}:malloc_limit_mb={limit}:quarantine_size_mb=64")
+    ubsan = "halt_on_error=1:abort_on_error=1" + (":print_stacktrace=1" if symbols else "")
+    return f"ASAN_OPTIONS={asan} UBSAN_OPTIONS={ubsan}"
+
+
+def fuzz_script(name, seconds, jobs):
+    out, env = f"out/{name}", f"{AFL_ENV} {sanitizer_env(jobs)}"
+    common = f"-i seeds/{name} -o {out} -V {seconds} -t 2000 -m none"
+    cmds = ["mkdir -p out", f"rm -rf {out}",
+            f"{env} afl-fuzz -M main {common} -c bin/{name}.cmplog -- bin/{name} > {out}.main.log 2>&1 &"]
+    for i in range(1, jobs):
+        cmds.append(f"{env} afl-fuzz -S s{i} {common} -- bin/{name} > {out}.s{i}.log 2>&1 &")
+    return "\n".join([*cmds, "wait"])
 
 
 def fuzz(verify_dir, name, seconds, log_path, jobs=1):
     """Fuzz one harness for this many seconds; jobs > 1 adds secondary instances. Each instance
-    gets a share of the container's memory. A failed allocation returns NULL, as it would without
-    sanitizers, so code that checks it carries on and code that doesn't crashes."""
-    out = f"out/{name}"
-    limit = instance_memory_mb(jobs)
-    env = FUZZ_ENV.replace("symbolize=0", f"symbolize=0:hard_rss_limit_mb={limit}:"
-                                          f"malloc_limit_mb={limit}:quarantine_size_mb=64")
-    common = f"-i seeds/{name} -o {out} -V {seconds} -t 2000 -m none"
-    cmds = [f"rm -rf {out}", f"{env} afl-fuzz -M main {common} -c bin/{name}.cmplog -- bin/{name} "
-                             f"> {out}.main.log 2>&1 &"]
-    for i in range(1, jobs):
-        cmds.append(f"{env} afl-fuzz -S s{i} {common} -- bin/{name} > {out}.s{i}.log 2>&1 &")
-    cmds.append("wait")
-    run(verify_dir, "mkdir -p out\n" + "\n".join(cmds), log_path, cpus=jobs, timeout=seconds + 600)
+    gets a share of the container's memory."""
+    run(verify_dir, fuzz_script(name, seconds, jobs), log_path, cpus=jobs, timeout=seconds + 600)
 
 
-REPLAY = r'''
-mkdir -p "replay/$H"
-find "out/$H" \( -path "*/queue/id:*" -o -path "*/crashes/id:*" \) -type f > "replay/$H.inputs" || true
+REPLAY_SECONDS = 10
+
+
+def replay_script(name, jobs, folder="replay", fault=None):
+    """Run each input listed in <folder>/<name>.inputs once, into <folder>/<name>/<n>.log. The
+    options are those of fuzzing, except that probes print. An input that fails runs again with
+    readable stack traces; if it fails the same way again, that log is kept."""
+    probes = "CSH_MODE=log" + (f" CSH_FAULT={int(fault)}" if fault is not None else "")
+    command = f'timeout {REPLAY_SECONDS} "bin/$H" "$f" < /dev/null'
+    return f"""H={shlex.quote(name)}; D={shlex.quote(folder)}
+rm -rf "${{D:?}}/${{H:?}}"
+mkdir -p "$D/$H"
 i=0
 while read -r f; do
-  i=$((i+1))
-  CSH_MODE=log UBSAN_OPTIONS=print_stacktrace=1 \
-  ASAN_OPTIONS=detect_leaks=0:allocator_may_return_null=1:symbolize=1 \
-    timeout 10 "bin/$H" "$f" > "replay/$H/$i.log" 2>&1 || true
-  echo "$f" >> "replay/$H/$i.log"
-done < "replay/$H.inputs"
-'''
+  i=$((i+1)); log="$D/$H/$i.log"; status=0
+  {probes} {sanitizer_env(jobs)} {command} > "$log" 2>&1 || status=$?
+  if [ $status -ne 0 ]; then
+    again=0
+    {probes} {sanitizer_env(jobs, symbols=True)} {command} > "$log.again" 2>&1 || again=$?
+    if [ $again -eq $status ]; then cat "$log.again" > "$log"; fi
+  fi
+  printf '\\nCSH exit %d\\n%s\\n' $status "$f" >> "$log"
+done < "$D/$H.inputs"
+"""
 
 
-def replay(verify_dir, name, log_path):
-    """Run every kept and crashing input once more, printing probe and sanitizer messages."""
-    run(verify_dir, f"H={shlex.quote(name)}\nrm -rf replay/{name}\n" + REPLAY, log_path)
+def fuzzed_inputs(verify_dir, name):
+    """Everything the fuzzer kept or saved as a crash, relative to verify_dir."""
+    out = verify_dir / "out" / name
+    return sorted(str(p.relative_to(verify_dir)) for kind in ("queue", "crashes")
+                  for p in out.glob(f"*/{kind}/id:*") if p.is_file())
+
+
+def seed_inputs(verify_dir, name):
+    return sorted(str(p.relative_to(verify_dir)) for p in (verify_dir / "seeds" / name).iterdir())
+
+
+def replay(verify_dir, name, inputs, log_path, jobs, folder="replay", fault=None):
+    """Run inputs once more, printing probe and sanitizer messages; returns read_replay's records.
+    jobs is the number the fuzzing ran with: it decides the memory limit."""
+    listed = verify_dir / folder / f"{name}.inputs"
+    listed.parent.mkdir(parents=True, exist_ok=True)
+    listed.write_text("".join(f"{i}\n" for i in inputs))
+    run(verify_dir, replay_script(name, jobs, folder, fault), log_path)
+    return read_replay(verify_dir, name, folder)
 
 
 # ---------------------------------------------------------------- reading results
 
-PROBE_RE = re.compile(r"^CSH (reach|hit) (\d+)$", re.M)
+PROBE_RE = re.compile(r"^CSH (reach|hit) (\d+)(?:\.(\d+))?$", re.M)
+FAULT_RE = re.compile(r"^CSH fault (\d+)$", re.M)
+EXIT_RE = re.compile(r"^CSH exit (\d+)$", re.M)
 SANITIZER_RE = re.compile(r"^(?:==\d+==)?ERROR: (\w+Sanitizer): ([\w-]+(?: of memory)?)"
-                          r"|^(\S+:\d+:\d+): runtime error: (.*)$", re.M)
-FRAME_RE = re.compile(r"^\s+#(\d+) 0x[0-9a-f]+ in (\S+) (\S+)$", re.M)
+                          r"|^(\S+:\d+:\d+): runtime error: (.*)$"
+                          r"|^==\d+==(\w+Sanitizer): (hard rss limit exhausted)", re.M)
+FRAME_RE = re.compile(r"^\s+#(\d+) 0x[0-9a-f]+ in (.+?) (\S+)(?: \(BuildId: \w+\))?$")
+# Where the memory an error is about came from: `0x... allocated by thread T0 here:`
+ORIGIN_RE = re.compile(r"\b(?:allocated|freed) by thread \S+.* here:$")
+SIGNALLED = 128  # a shell's exit status for a process killed by signal n is 128 + n
+TIMED_OUT = 124
 
 
-def read_replay(verify_dir, name):
-    """One record per input: the probes it reached and hit, and its first sanitizer report."""
-    records = []
-    folder = verify_dir / "replay" / name
-    for path in sorted(folder.glob("*.log"), key=lambda p: int(p.stem)):
-        text = path.read_text(errors="replace")
-        lines = text.rstrip("\n").split("\n")
-        record = {"input": lines[-1], "reach": set(), "hit": set(), "error": None}
-        for m in PROBE_RE.finditer(text):
-            record["reach" if m.group(1) == "reach" else "hit"].add(int(m.group(2)))
-        m = SANITIZER_RE.search(text)
-        if m:
-            frames = []
-            for _, fn, loc in FRAME_RE.findall(text[m.start():]):
-                frames.append((fn, loc))
-                if fn == "LLVMFuzzerTestOneInput":  # below it is the fuzzer's driver
-                    break
-            own = [f for f in frames if not f[0].startswith(("__", "LLVMFuzzer"))
-                   and "compiler-rt" not in f[1] and "sanitizer" not in f[1]]
-            if m.group(1):
-                kind = f"{m.group(1)}: {m.group(2)}"
-            else:
-                kind = f"UBSan: {m.group(4)}"
-                own = own or [("?", m.group(3))]
-            hits_before = {int(h) for h in re.findall(r"^CSH hit (\d+)$", text[:m.start()], re.M)}
-            record["error"] = {"kind": kind, "frames": own[:5], "after_hits": sorted(hits_before)}
-        records.append(record)
-    return records
+def read_replay(verify_dir, name, folder="replay"):
+    """One record per input: the probes it reached, the conditions (finding, number) it hit, how
+    it ended, and its first sanitizer report."""
+    return [read_log(path.read_text(errors="replace"))
+            for path in sorted((verify_dir / folder / name).glob("*.log"), key=lambda p: int(p.stem))]
+
+
+def read_log(text):
+    record = {"input": text.rstrip("\n").split("\n")[-1], "status": _status(text), "error": None,
+              **_probes(text), "fault": bool(FAULT_RE.search(text))}
+    m = SANITIZER_RE.search(text)
+    if m:
+        stack, origins = _stacks(text[m.start():])
+        if m.group(1):
+            kind = f"{m.group(1)}: {m.group(2)}"
+        elif m.group(3):
+            kind = f"UBSan: {m.group(4)}"
+            stack = stack or [("?", m.group(3))]
+        else:
+            kind = f"{m.group(5)}: {m.group(6)}"
+        before = _probes(text[:m.start()])
+        record["error"] = {"kind": kind, "frames": stack, "origins": origins,
+                           "after_reach": sorted(before["reach"]), "after_hits": sorted(before["hit"])}
+    elif crashed(record):
+        record["error"] = {"kind": f"killed by signal {record['status'] - SIGNALLED}, no sanitizer report",
+                           "frames": [], "origins": [],
+                           "after_reach": sorted(record["reach"]), "after_hits": sorted(record["hit"])}
+    return record
+
+
+def crashed(record):
+    return (record["status"] or 0) > SIGNALLED
+
+
+def _status(text):
+    """The exit status; None for logs of older versions, unless the driver said it finished."""
+    m = EXIT_RE.findall(text)
+    if m:
+        return int(m[-1])
+    return 0 if re.search(r"^Execution successful\.$", text, re.M) else None
+
+
+def _probes(text):
+    found = {"reach": set(), "hit": set()}
+    for kind, finding, condition in PROBE_RE.findall(text):
+        found[kind].add(int(finding) if kind == "reach" else (int(finding), int(condition or 0)))
+    return found
+
+
+def _stacks(report):
+    """The project's frames of a report: the stack of the error, and the stacks of where its
+    memory was allocated or freed. Frames below the fuzz entry are the fuzzer's driver."""
+    stack, origins = [], []
+    current, started = None, False
+    for line in report.split("\n"):
+        frame = FRAME_RE.match(line)
+        if ORIGIN_RE.search(line):
+            current = []
+            origins.append(current)
+            continue
+        if not frame:
+            if not line.strip():
+                current = None  # a blank line ends a stack
+            continue
+        number, function, where = frame.groups()
+        if number == "0" and not started:
+            current, started = stack, True
+        if current is None:
+            continue
+        if not (function.startswith(("__", "LLVMFuzzer")) or "compiler-rt" in where or "sanitizer" in where):
+            current.append((function, where))
+        if function == "LLVMFuzzerTestOneInput":
+            current = None
+    return stack, origins
+
+
+def unreproduced(name, records):
+    """Inputs the fuzzer saved as crashes that did not fail when replayed. They are not evidence
+    of a bug, but not proof of its absence either: the crash may need the state left by earlier
+    inputs, or something outside the program."""
+    found = []
+    for r in records:
+        if "/crashes/" not in r["input"] or crashed(r) or r["error"]:
+            continue
+        if r["status"] is None:
+            reason = "no error in the log; how it ended was not recorded"
+        elif r["status"] == TIMED_OUT:
+            reason = f"stopped after {REPLAY_SECONDS}s without an error"
+        else:
+            reason = f"ended with status {r['status']} and no error"
+        signal = re.search(r"\bsig:(\d+)", r["input"])
+        found.append({"harness": name, "input": r["input"], "signal": int(signal[1]) if signal else None,
+                      "status": r["status"], "reason": reason})
+    return found

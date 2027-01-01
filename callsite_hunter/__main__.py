@@ -54,6 +54,11 @@ def build_parser():
     p.add_argument("--jobs", type=int, default=4, help="parallel fuzzer instances per harness (default: 4)")
     p.add_argument("--focus", action="store_true",
                    help="measure coverage only in functions on the way to the findings (AFL++ allowlist)")
+    p.add_argument("--allow-empty-seed", action="store_true",
+                   help="also fuzz harnesses that have no real seed inputs, from 64 zero bytes")
+    p.add_argument("--inject-failure", action="store_true",
+                   help="also run each unchecked call once with it reporting failure, in the local "
+                        "test build only; results are listed apart, as 'under injected fault'")
     return parser
 
 
@@ -66,11 +71,14 @@ def parse_time(text):
 
 
 VERDICT_TEXT = {
-    "no-harness": "no harness reaches it yet",
-    "not-reached": "the fuzzer never ran the call",
-    "reached": "the call ran; the condition never happened",
-    "condition-hit": "the condition happens and the code goes on",
-    "memory-error": "a sanitizer error follows",
+    "no-harness": "not tested: no harness for it runs",
+    "no-seeds": "not tested: its harness has no real seed inputs",
+    "no-probe": "not observed: the call could not be instrumented",
+    "not-reached": "not tested: no input ran the call",
+    "reached-untested": "the call ran; there was no condition to test",
+    "reached": "the call ran; the tested condition did not happen on these inputs",
+    "condition-hit": "the tested condition happened; its effect was not judged",
+    "memory-error": "a sanitizer error connected to the call",
 }
 
 
@@ -129,16 +137,19 @@ def cmd_verify(args):
     workspace = Workspace(Project.parse(args.project), args.workdir)
     if not (workspace.scan_dir / "findings.json").exists():
         raise ValueError(f"no findings in {workspace.scan_dir}; run `scan` first")
-    targets, other = verify(workspace, set(args.findings or []), parse_time(args.time), args.jobs, args.focus)
+    targets, other = verify(workspace, set(args.findings or []), parse_time(args.time), args.jobs, args.focus,
+                            empty_seed=args.allow_empty_seed, inject=args.inject_failure)
     print(f"\n{workspace.project}:")
     for t in targets:
         verdict = t.get("verdict", "no-harness")
         counts = f"reached by {t['reached_by']}/{t['inputs']} inputs, hit by {t['hit_by']}" \
             if "inputs" in t else t.get("note", "")
         where = f"{t['file']}:{t['line']}"
-        print(f"  #{t['finding']:<3} {where:28} {verdict:14} {VERDICT_TEXT[verdict]} ({counts})")
+        print(f"  #{t['finding']:<3} {where:28} {verdict:16} {VERDICT_TEXT[verdict]} ({counts})")
         for e in t.get("errors", []):
-            print(f"        {e['kind']} in {e['where']} ({e['count']} inputs)")
+            print(f"        {e['kind']} in {e['where']} ({e['count']} inputs): {e['connection']}")
+        if t.get("injected"):
+            print(f"        {t['injected']['note']}")
     if other:
         print(f"  {len(other)} other sanitizer errors found on the way:")
         for e in other:
