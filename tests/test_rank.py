@@ -87,6 +87,11 @@ class OrderTest(unittest.TestCase):
         self.assertIn("test code", ranked[1]["reason"])
         self.assertIn("may not be enough", ranked[2]["reason"])
 
+    def test_no_check_comes_before_a_doubtful_check(self):
+        found = [finding("a", 1, .9, verdict="weak"), finding("b", 2, .3),
+                 finding("c", 3, .8, rule_failed=True)]
+        self.assertEqual(self.lines(found), [2, 1, 3])
+
     def test_errors_and_decisions_move_a_finding(self):
         found = [finding("a", 1, .9, decision="harmless"), finding("b", 2, .8, rule_failed=True),
                  finding("c", 3, .7), finding("d", 4, .6, decision="unclear"),

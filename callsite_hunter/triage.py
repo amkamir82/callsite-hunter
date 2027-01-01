@@ -208,7 +208,7 @@ def suggest_finding(item):
                     "reason": f"the condition happens ({fz['hit_by']} inputs), but "
                               f"what it fills ({', '.join(impact['unused'])}) is never used after the call"}
         return {"decision": "bug",
-                "reason": f"the condition happens ({fz['hit_by']} inputs) and the code goes on; "
+                "reason": f"the condition happens ({fz['hit_by']} inputs); "
                           "no memory error seen: check what the value does next"}
     if verdict == "reached-untested" or verdict == "reached" and not (fz.get("probe") or {}).get("condition"):
         return {"decision": "needs-verify",
@@ -224,7 +224,10 @@ def suggest_finding(item):
     if verdict == "not-reached":
         return {"decision": "needs-verify",
                 "reason": "the fuzzer never ran the call: better seeds or a closer harness"}
-    return {"decision": "needs-verify", "reason": fz.get("note") or "no harness reaches it"}
+    untested = {"no-seeds": "its harness has no real seed inputs, so it was not fuzzed: add seeds",
+                "no-probe": "the call could not be instrumented, so it was not tested: read the code"}
+    return {"decision": "needs-verify",
+            "reason": untested.get(verdict) or fz.get("note") or "no harness reaches it"}
 
 
 def suggest_error(item):

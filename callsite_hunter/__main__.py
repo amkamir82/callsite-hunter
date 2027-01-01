@@ -6,6 +6,7 @@ import os
 import signal
 import sys
 from collections import Counter
+from pathlib import Path
 
 from . import __version__, bench
 from .backends.joern import JoernError
@@ -15,7 +16,7 @@ from .git import GitError
 from .nvd import NVDSearch
 from .scan import scan
 from .select import select
-from .triage import triage
+from .triage import TOP, triage, triage_projects
 from .verify import verify
 from .workspace import DEFAULT_ROOT, Project, Workspace
 
@@ -46,7 +47,11 @@ def build_parser():
     p.add_argument("--refresh", action="store_true", help="rebuild the graph even if it is up to date")
     commands.add_parser("status", help="show how far each project in the work folder has got")
     p = commands.add_parser("triage", help="4. rank findings and fuzzing results, suggest what to do")
-    p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
+    p.add_argument("projects", nargs="+", metavar="project", help="GitHub project, e.g. libgd/libgd")
+    p.add_argument("--top", type=int, default=TOP,
+                   help="findings shown with full evidence (default: %(default)s); the rest are listed")
+    p.add_argument("--out", metavar="DIR",
+                   help="folder for the page that ranks several projects together (default: <workdir>/triage)")
     p = commands.add_parser("verify", help="5. fuzz the findings' call sites to see if the problem happens")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p.add_argument("--finding", type=int, action="append", dest="findings",
@@ -163,17 +168,22 @@ def cmd_bench(args):
 
 
 def cmd_triage(args):
-    workspace = Workspace(Project.parse(args.project), args.workdir)
-    if not (workspace.scan_dir / "findings.json").exists():
-        raise ValueError(f"no findings in {workspace.scan_dir}; run `scan` first")
-    items = triage(workspace)
-    print(f"\n{workspace.project}: {len(items)} items")
-    for i, item in enumerate(items, 1):
+    workspaces = [Workspace(Project.parse(p), args.workdir) for p in args.projects]
+    for workspace in workspaces:
+        if not (workspace.scan_dir / "findings.json").exists():
+            raise ValueError(f"no findings in {workspace.scan_dir}; run `scan` first")
+    if len(workspaces) == 1 and not args.out:
+        out, items = workspaces[0].triage_dir, triage(workspaces[0], args.top)
+    else:
+        out = Path(args.out or Path(args.workdir) / "triage")
+        items = triage_projects(workspaces, out, args.top)
+    print(f"\n{', '.join(str(w.project) for w in workspaces)}: {len(items)} items, the first {args.top}:")
+    for i, item in enumerate(items[:args.top], 1):
         decision = item["decision"] or item["suggested"]["decision"]
         mark = "" if item["decision"] else " (suggested)"
         print(f"  {i:<3} {decision + mark:26} {item['file']}:{item['line']:<5} {item['title'][:60]}")
         print(f"      {item['suggested']['reason'][:110]}")
-    print(f"Review: {workspace.triage_dir / 'review.md'} (private; edit decisions in triage.json)")
+    print(f"Review: {out / 'review.md'} (private; fill in its decision boxes and run triage again)")
     return 0
 
 

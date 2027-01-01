@@ -7,7 +7,8 @@ weaker evidence than 90 of 100. (ESSS uses the same bound to keep rare functions
 it is strict, and lowers them.)
 
 Findings of one callee stand or fall together, so they are grouped: callees come in order of
-their best score and get SHOWN_PER_CALLEE places per round. Nothing is ever left out.
+their best score and get SHOWN_PER_CALLEE places per round. Calls without any check come before
+calls whose check may not be enough. Nothing is ever left out.
 
 Reachability, fuzzing hits and the old CVE's severity don't change the order: none of them told
 real findings from false ones in the findings labelled so far. They are shown as evidence.
@@ -23,7 +24,7 @@ CONFIDENCE_Z = 1.96  # 95%
 SHOWN_PER_CALLEE = 5  # the first 50 places are shared by at least ten callees
 
 # What moves a finding out of the normal order, best first
-SEEN, NORMAL, BROKEN_RULE, DISMISSED = range(4)
+SEEN, UNCHECKED, DOUBTFUL, BROKEN_RULE, DISMISSED = range(5)
 DECIDED = {"real": SEEN, "vulnerability": SEEN, "bug": SEEN,
            "guarded": DISMISSED, "harmless": DISMISSED, "ignore": DISMISSED}
 
@@ -142,7 +143,7 @@ def order(findings):
     for finding in findings:
         groups[(finding["project"], finding["callee"])].append(finding)
     result = []
-    for tier in (SEEN, NORMAL, BROKEN_RULE, DISMISSED):
+    for tier in range(DISMISSED + 1):
         result += _rounds([[f for f in group if _tier(f) == tier] for group in groups.values()])
     placed = Counter()
     for rank, finding in enumerate(result, 1):
@@ -158,7 +159,9 @@ def _tier(finding):
         return DECIDED[finding["decision"]]
     if finding.get("error_seen"):
         return SEEN
-    return BROKEN_RULE if finding.get("rule_failed") else NORMAL
+    if finding.get("rule_failed"):
+        return BROKEN_RULE
+    return DOUBTFUL if doubtful(finding) else UNCHECKED
 
 
 def _rounds(groups):

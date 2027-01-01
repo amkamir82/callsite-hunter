@@ -34,6 +34,15 @@ static int read_data(void *in, char *out)
 """
 
 
+
+class UntestedTest(unittest.TestCase):
+    def test_a_finding_that_was_not_tested_says_so(self):
+        for verdict, words in (("no-seeds", "add seeds"), ("no-probe", "read the code")):
+            found = triage.suggest_finding({"fuzzing": {"verdict": verdict}})
+            self.assertEqual(found["decision"], "needs-verify")
+            self.assertIn(words, found["reason"])
+
+
 class TriageTest(unittest.TestCase):
     def setUp(self):
         self.src = Path(tempfile.mkdtemp())
