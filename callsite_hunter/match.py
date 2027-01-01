@@ -3,20 +3,22 @@
 Every check returns a verdict:
   ok       the call site uses the function correctly, as far as the pattern says
   finding  it misses what the fix added at the original call site
-  weak     it has a check, but a different one than the fix used
+  weak     it has a check, but not one shown to be enough for what the fix rejects
   skip     the pattern doesn't apply (value passed on to the caller, constant argument, ...)
+
+and says about the guard, in guard_status: none, unknown (there is one, but it isn't shown to be
+enough) or sufficient. handled_by names what else makes the site safe, when it isn't a check of
+the value itself. What the fix rejects comes from rules.py, what values are possible at the call
+from values.py.
 """
 
 import re
 
-from .constants import evaluate
+from . import csyntax, rules, values
+from .constants import type_size
 from .graph import ADDRESS_OF, ASSIGNMENT, norm
+from .values import COMPARISONS, RULES_OUT, SWAPPED
 
-COMPARISONS = {
-    "<operator>.equals": "==", "<operator>.notEquals": "!=", "<operator>.lessThan": "<",
-    "<operator>.greaterThan": ">", "<operator>.lessEqualsThan": "<=",
-    "<operator>.greaterEqualsThan": ">=",
-}
 NOT = "<operator>.logicalNot"
 TERM_OPERATORS = {"<operator>.fieldAccess", "<operator>.indirectFieldAccess",
                   "<operator>.indirectIndexAccess", "<operator>.indexAccess", "<operator>.indirection"}
@@ -42,6 +44,27 @@ def is_term(m, nid):
 def all_terms(m, nid):
     """Every variable, field, element, dereference and call in a subtree, at any depth."""
     return {norm(m.code(d)) for d in m.descendants(nid) if is_term(m, d)}
+
+
+# What a helper that answers a question about sizes or ranges is called.
+HELPER_RE = re.compile(r"overflow|check|valid|limit|range|bound|exceed|fits?(_|$)|sanity|safe|ckd_|"
+                       r"too_?(big|large|long)|^is[A-Z_]", re.I)
+
+
+def tested_terms(m, nid):
+    """The terms a condition asks about. `malloc(n) == NULL` tests what malloc returned, not n;
+    `overflows(n, 4)` does test n."""
+    found, stack = set(), [nid]
+    while stack:
+        d = stack.pop()
+        if is_term(m, d):
+            found.add(norm(m.code(d)))
+        name = m.node(d).get("name") or ""
+        if m.node(d)["label"] == "CALL" and not m.is_operator(d) and m.expansion(d) is None \
+                and not HELPER_RE.search(name):
+            continue
+        stack.extend(m.children.get(d, []))
+    return found
 
 
 def top_terms(m, nid):
@@ -149,22 +172,6 @@ def _reaches(m, start, target, avoid):
     return False
 
 
-def tested_value(m, value_node, condition_root):
-    """How a condition tests a value: (operator, other operand node or None)."""
-    node = value_node
-    while node != condition_root and node in m.parent:
-        parent = m.parent[node]
-        name = m.node(parent).get("name")
-        if name in COMPARISONS:
-            args = m.arguments(parent)
-            other = args[1] if args and args[0] == node else (args[0] if args else None)
-            return COMPARISONS[name], other
-        if name == NOT:
-            return "!", None
-        node = parent
-    return "truth", None
-
-
 def directly_in_condition(m, call):
     """The condition root if the call's value is tested by it, as in `if (f(x) != n)`."""
     node = call
@@ -184,6 +191,16 @@ def directly_in_condition(m, call):
 
 def check_return(m, call, pattern, lookup=None):
     """Is the call's return value checked the way the fix checked it?"""
+    verdict = _check_return(m, call, pattern)
+    if verdict["verdict"] == "finding":
+        earlier = _checked_before(m, call, pattern)
+        if earlier:
+            return Verdict("ok", "checked", check=earlier["check"], guard_status="sufficient",
+                           handled_by="the same question was asked and checked before")
+    return verdict
+
+
+def _check_return(m, call, pattern):
     root = directly_in_condition(m, call)
     parent, child = m.value_parent(call)
     if root is not None and not (parent is not None and m.node(parent).get("name") == ASSIGNMENT):
@@ -195,10 +212,62 @@ def check_return(m, call, pattern, lookup=None):
     if pnode.get("name") == ASSIGNMENT and m.arguments(parent)[1] == child:
         return _check_stored(m, call, parent, pattern, directly_in_condition(m, parent))
     if parent is None or pnode.get("label") in ("BLOCK", "CONTROL_STRUCTURE"):
-        return Verdict("finding", "ignored", detail="return value ignored")
+        return Verdict("finding", "ignored", guard_status="none", detail="return value ignored")
     if pnode.get("label") == "CALL" and not m.is_operator(parent):
         return Verdict("skip", "passed-on", detail=f"passed to {pnode.get('name')}")
-    return Verdict("finding", "used-unchecked", detail=f"used in `{m.code(parent)}` without a check")
+    computed = _check_computed(m, call, pattern)
+    if computed is not None:
+        return computed
+    return Verdict("finding", "used-unchecked", guard_status="none",
+                   detail=f"used in `{m.code(parent)}` without a check")
+
+
+def _check_computed(m, call, pattern):
+    """`left = size_of(f) - used; if (n > left) return;` checks n against size_of(f). Only for
+    values the fix used as the limit of something else; a check of a computed value says little
+    about whether the result itself was an error."""
+    if not _is_limit(rules.result_requirement(pattern, m.constants)):
+        return None
+    node = call
+    while node in m.parent and (m.is_operator(m.parent[node]) or m.is_transparent(m.parent[node])):
+        node = m.parent[node]
+        args = m.arguments(node)
+        if m.node(node).get("name") != ASSIGNMENT:
+            continue
+        lhs = args[0]
+        for use in _flow(m, lhs, m.node(lhs).get("name") or norm(m.code(lhs))):
+            found = m.enclosing_condition(use)
+            if found and _tested(m, use, found[1])[0] in ("<", ">", "<=", ">="):
+                return Verdict("ok", "checked", guard_status="sufficient",
+                               check={"condition": m.code(found[1]), "line": m.node(found[1]).get("line")},
+                               handled_by=f"`{m.code(lhs)}`, computed from it, is used as a limit")
+        break
+    return None
+
+
+def _is_limit(requirement):
+    """Did the fix compare something of its own with the value, as in `length > size_of(f)`?"""
+    return (requirement is not None and requirement.kind == "value"
+            and requirement.number is None and not requirement.names
+            and not rules.is_name_of_limit(requirement.text) and requirement.operator in "<=>=")
+
+
+def _checked_before(m, call, pattern):
+    """The verdict of an earlier identical call whose check decides whether this one runs. Only
+    for functions that read: a second `read(f)` gives the next value."""
+    name = m.node(call).get("name")
+    if m.types is None or name not in m.types.readers:
+        return None
+    text, target = values.of(m).text(call), m.cfg_node(call)
+    for other in m.calls(name):
+        found = m.enclosing_condition(other)
+        if other == call or found is None or values.of(m).text(other) != text:
+            continue
+        if any(guards(m, p, target) for p in branch_points(m, found[1])):
+            verdict = _check_return(m, other, pattern)
+            if verdict["verdict"] == "ok" and "check" in verdict:
+                return verdict
+    return None
 
 
 def _check_stored(m, call, assignment, pattern, root=None):
@@ -223,7 +292,8 @@ def _check_stored(m, call, assignment, pattern, root=None):
     if counted is not None and want_to.get("kind") == "argument":
         # The fix compared the result with the requested size: it is a count. Code that goes
         # on with the count it actually got (`used += n`, `parse(buf, n)`) handles short reads.
-        return Verdict("ok", "count-used", variable=var,
+        return Verdict("ok", "count-used", variable=var, guard_status="sufficient",
+                       handled_by="the code goes on with the count it got",
                        detail=f"{var} is used as the count actually read: `{m.code(counted)}`")
     if verdicts:
         return verdicts[0]
@@ -234,8 +304,10 @@ def _check_stored(m, call, assignment, pattern, root=None):
         return Verdict("skip", "stored-in-field", detail=f"stored in {m.code(lhs)}; it is used, or "
                        "checked, wherever that field is read")
     if not uses:
-        return Verdict("finding", "stored-unused", detail=f"stored in {var} but never used")
-    return Verdict("finding", "stored-unchecked", detail=f"stored in {var} and used without a check")
+        return Verdict("finding", "stored-unused", guard_status="none",
+                       detail=f"stored in {var} but never used")
+    return Verdict("finding", "stored-unchecked", guard_status="none",
+                   detail=f"stored in {var} and used without a check")
 
 
 def _later_uses(m, start, var):
@@ -306,38 +378,133 @@ def scanf_conversions(m, call):
     return None
 
 
+def _tested(m, value_node, root):
+    """How a condition tests a value: (operator with the value on the left, other side)."""
+    node = value_node
+    while node != root and node in m.parent:
+        parent = m.parent[node]
+        name = m.node(parent).get("name")
+        if name in COMPARISONS:
+            args = m.arguments(parent)
+            if args and args[0] == node:
+                return COMPARISONS[name], args[1]
+            return SWAPPED[COMPARISONS[name]], args[0] if args else None
+        if name == NOT:
+            return "!", None
+        node = parent
+    return "truth", None
+
+
 def _compare(m, call, value_node, root, pattern, variable=None):
-    op, other = tested_value(m, value_node, root)
-    want = pattern["check"]
-    want_to = want.get("compared_to") or {}
+    """Does this condition tell the results the fix rejects from the others?"""
+    op, other = _tested(m, value_node, root)
     site = {"condition": m.code(root), "line": m.node(root).get("line"), "operator": op}
     if variable:
         site["variable"] = variable
-    if not want_to or want_to.get("kind") == "expression":
-        return Verdict("ok", "checked", check=site)
-    other_code = norm(m.code(m.strip(other))) if other is not None else None
+    want = rules.result_requirement(pattern, m.constants)
     shown = m.code(other) if other is not None else op
-    if want_to["kind"] == "argument":
-        args = m.arguments(call)
-        index = want_to["index"]
-        expected = norm(m.code(m.strip(args[index]))) if index < len(args) else None
-        if other_code is not None and other_code == expected or \
-                _same_value(m.constant_value(other) if other is not None else None,
-                            m.constant_value(args[index]) if index < len(args) else None):
-            return Verdict("ok", "checked", check=site)
-        return Verdict("weak", "checked-differently", check=site,
-                       detail=f"compared with {shown!r}, the fix compares with argument {index + 1} "
-                              f"({expected})")
-    expected = norm(want_to.get("text"))
+
+    def enough():
+        return Verdict("ok", "checked", check=site, guard_status="sufficient")
+
+    def unsure(expected):
+        return Verdict("weak", "checked-differently", check=site, guard_status="unknown",
+                       detail=f"compared with {shown!r}, {expected}")
+
+    if want is None:
+        return enough()  # the fix only asks whether the value is set
+    if want.kind == "argument":
+        args, index = m.arguments(call), want.index
+        if index >= len(args):
+            return unsure(f"the fix compares with argument {index + 1}")
+        v = values.of(m)
+        if other is not None and (v.text(other) == v.text(args[index]) or _same_value(
+                m.constant_value(other), m.constant_value(args[index]))):
+            return enough()
+        return unsure(f"the fix compares with argument {index + 1} ({norm(m.code(args[index]))})")
+    number = want.number
+    fails = want.operator
     if m.node(call).get("name") in SCANF_FAMILY:
         count = scanf_conversions(m, call)
         if count is not None:
-            expected = str(count)  # the fix compared with its own format's count
-    if other_code is not None and (other_code == expected or _same_value(
-            m.constant_value(other), evaluate(expected, m.constants))):
-        return Verdict("ok", "checked", check=site)
-    return Verdict("weak", "checked-differently", check=site,
-                   detail=f"compared with {shown!r}, expected {expected}")
+            number, fails = count, "!=" if op in ("==", "!=") else "<"  # its own format's count
+    if number is not None:
+        tested = 0 if other is None else values.number(m.code(m.strip(other)), m.constants)
+        if tested is None and other is not None:
+            tested = m.constant_value(other)
+        if tested is None:
+            if op in ("==", "!=") and not _can_fail(m, other, root, fails, number):
+                return enough()  # equal to a value that isn't a failure
+        elif separates({"!": "==", "truth": "!="}.get(op, op), tested, fails, number,
+                       _leaves(m, value_node, root)):
+            return enough()
+        return unsure(f"expected {want.text or number}")
+    if _is_limit(want):
+        # compared with a variable of the fixed function: here another one plays that role
+        return enough() if op in ("<", ">", "<=", ">=") else unsure(f"expected {want.text}")
+    if other is not None and want.same_bound(values.of(m), other):
+        return enough()
+    if want.names or rules.is_name_of_limit(want.text):
+        return unsure(f"expected {want.text}")
+    return enough() if op not in ("truth", "!") else unsure(f"expected {want.text}")
+
+
+def _can_fail(m, node, root, operator, number):
+    """Could this other side of an equality itself be a failure value? `(ssize_t) length` with
+    an unsigned length is never the negative error value."""
+    v = values.of(m)
+    return not v.excluded(v.inner(node), m.cfg_node(root), values.Failure(operator, number))
+
+
+def _holds(value, op, bound):
+    return {"==": value == bound, "!=": value != bound, "<": value < bound, "<=": value <= bound,
+            ">": value > bound, ">=": value >= bound}[op]
+
+
+def separates(op, tested, fails, number, leaves=None):
+    """Does the test `x op tested` split off all failing values (`x fails number`)? leaves tells
+    for which outcome the code gives up; the other outcome must then hold no failure."""
+    if fails == "!=":
+        leaves = None  # only one value is right, so testing for it tells them apart either way
+    samples = {n + d for n in (tested, number) for d in (-1, 0, 1)} | {-2 ** 40, 2 ** 40}
+    for outcome in (True, False):
+        if outcome == leaves:
+            continue
+        passing = [x for x in samples if _holds(x, op, tested) == outcome]
+        if any(_holds(x, fails, number) for x in passing):
+            continue
+        # `if (n == 0)` picks one good value; that says nothing about how the others go on
+        if leaves is None and len(passing) == 1 and fails != "!=":
+            continue
+        return True
+    return False
+
+
+def _leaves(m, value_node, root):
+    """The outcome of the test on which the statement's body gives up (return, goto, ...), or
+    None if the body does something else."""
+    ctrl = m.condition_of.get(root)
+    if ctrl is None or m.node(ctrl).get("control") != "IF":
+        return None
+    v = values.of(m)
+    for point in branch_points(m, root):
+        inside = set(m.descendants(point))
+        if value_node not in inside and point != m.cfg_node(root):
+            continue
+        taken = v.truth_edge(point, root)
+        other = next((s for s in m.succ[point] if s != taken), None)
+        negated = m.node(point).get("name") == NOT
+        for node, outcome in ((taken, True), (other, False)):
+            if node is not None and _in_body(m, node, ctrl) and not _reaches(m, node, other if
+                                                                            outcome else taken, point):
+                if negated or len(m.succ[point]) != 2:
+                    return None
+                return outcome
+    return None
+
+
+def _in_body(m, node, ctrl):
+    return any(a == ctrl for a in m.ancestors(node)) and m.enclosing_condition(node) is None
 
 
 def _same_value(a, b):
@@ -357,45 +524,134 @@ def check_output(m, call, pattern, lookup=None):
         term = "*" + norm(m.code(arg))
     start = m.cfg_node(call)
     after = _reached_value(m, start, term)
-    inside_call = set(m.descendants(call))
-    for point, root in all_branch_points(m):
-        # The value must be tested outside the call that writes it: in `if (!get(&n))` the
-        # condition holds `&n` but tests only the return value. A loop condition such as
-        # `i < n` uses n as a bound; it doesn't validate it.
-        if _is_loop_condition(m, root):
-            continue
-        tested = {norm(m.code(d)) for d in m.descendants(root) if is_term(m, d) and d not in inside_call}
-        if point in after and term in tested and m.dominates(start, point):
-            check = {"condition": m.code(root), "line": m.node(root).get("line")}
-            return Verdict("ok", "checked", check=check, value=term)
+    tests = _output_tests(m, call, term, after)
     occurrences = sorted((n for n in after if is_term(m, n) and norm(m.code(n)) == term),
                          key=lambda n: m.node(n).get("line", 0))
     used = [n for n in occurrences if use_kind(m, n) in RISKY_USES]
     pointer = term[1:] if term.startswith("*") else None
-    if not used and pointer in {p["name"] for p in m.parameters}:
+    if not used and not tests and pointer in {p["name"] for p in m.parameters}:
         # Written through the function's own output parameter: the caller uses the value.
         return Verdict("skip", "escapes-to-caller", value=term,
                        detail=f"{term} is returned to the caller through parameter {pointer}; "
                               "its callers decide whether it is checked")
-    if not used:
+    if not used and not tests:
         kinds = sorted({use_kind(m, n) for n in occurrences} - {"check"})
         return Verdict("skip", "no-risky-use", value=term,
                        detail=f"{term} is not used as an index, size, bound or in arithmetic"
                               + (f" (only: {', '.join(kinds)})" if kinds else ""))
+    want = rules.result_requirement(pattern, m.constants)
+    failure = want.failure(m, call) if want else None
+    v = values.of(m, lookup)
+    if tests and (failure is None or all(v.excluded(u, m.cfg_node(u), failure, write=start) for u in used) and
+                  (used or any(_rejects(m, point, root, term, failure) for point, root in tests))):
+        return Verdict("ok", "checked", check=_shown(m, tests[0][1]), value=term,
+                       guard_status="sufficient")
     # Uses that only pass the value to a function which checks it itself are fine.
-    unchecked = []
+    unchecked, checker = [], None
     for use in used:
-        checker = _passed_to_checking_callee(m, use, lookup)
-        if checker is None:
+        found = _passed_to_checking_callee(m, use, lookup, want)
+        if found is None:
             unchecked.append(use)
-    if not unchecked:
-        return Verdict("ok", "callee-checks", value=term,
-                       detail=f"{term} only goes to functions that check it: "
-                              + _passed_to_checking_callee(m, used[0], lookup))
+        checker = checker or found
+    if used and not unchecked:
+        return Verdict("ok", "callee-checks", value=term, guard_status="sufficient",
+                       handled_by=checker, detail=f"{term} only goes to functions that check it: "
+                       + checker)
+    if used and pattern["check"].get("result_test_helps") and \
+            all(_result_protects(m, call, u, index) for u in unchecked):
+        return Verdict("ok", "result-checked", value=term, guard_status="sufficient",
+                       handled_by="the call's own return value is checked before the value is used")
+    if tests:
+        return Verdict("weak", "checked-differently", check=_shown(m, tests[0][1]), value=term,
+                       guard_status="unknown",
+                       detail=f"{term} is checked, but not shown to be enough for the rule "
+                              f"(fails when {want.operator} {want.text})")
     first = unchecked[0]
     return Verdict("finding", "unchecked-output", value=term, use=use_kind(m, first),
+                   guard_status="none",
                    detail=f"{term} is used as {use_kind(m, first)} without a check "
                           f"(line {m.node(first).get('line')}: `{m.code(_statement_of(m, first))}`)")
+
+
+def _shown(m, root):
+    return {"condition": m.code(root), "line": m.node(root).get("line")}
+
+
+def _output_tests(m, call, term, after):
+    """Conditions after the call that test the written value: (branch point, condition root).
+
+    The value must be tested outside the call that writes it: in `if (!get(&n))` the condition
+    holds `&n` but tests only the return value. A loop condition such as `i < n` uses n as a
+    bound; it doesn't validate it."""
+    inside_call, found = set(m.descendants(call)), []
+    for point, root in all_branch_points(m):
+        if point not in after or _is_loop_condition(m, root):
+            continue
+        if term in tested_terms(m, point) and not inside_call & set(m.descendants(point)):
+            found.append((point, root))
+    return found
+
+
+def _rejects(m, point, root, term, failure):
+    """Is the failure impossible on one side of this test?"""
+    v = values.of(m)
+    for truth in (True, False):
+        for fact in v.facts_of(point, truth):
+            if v.text(fact.left) != term:
+                continue
+            if v._rules_out(fact, failure):
+                return True
+            if failure.number is not None and not values._empty(values.ANYTHING, failure) and \
+                    values._empty(v._narrow(values.ANYTHING, [fact], 0), failure):
+                return True
+    return False
+
+
+def _result_protects(m, call, use, index):
+    """Does a test of the call's own return value decide whether this use runs? For the scanf
+    family the count must cover the value: `sscanf(s, "%d %d", &a, &b) != 1` leaves b unset."""
+    parent, _ = m.value_parent(call)
+    tested = set(m.descendants(call)) & {call}
+    if parent is not None and m.node(parent).get("name") == ASSIGNMENT:
+        lhs = m.arguments(parent)[0]
+        tested |= set(_flow(m, lhs, m.node(lhs).get("name") or norm(m.code(lhs))))
+        tested.add(parent)
+    v, target = values.of(m), m.cfg_node(use)
+    for point, root in all_branch_points(m):
+        if not tested & set(m.descendants(point)) or not guards(m, point, target):
+            continue
+        if "scanf" not in (m.node(call).get("name") or "").lower():
+            return True
+        live = [s for s in m.succ[point] if _reaches(m, s, target, avoid=point)]
+        needed = values.Failure("<", index - _format_index(m, call))
+        facts = v.facts_of(point, live[0] == v.truth_edge(point, root))
+        if any(values._empty(v._narrow(values.ANYTHING, [f], 0), needed) for f in facts):
+            return True
+    return False
+
+
+def _format_index(m, call):
+    return next((i for i, a in enumerate(m.arguments(call))
+                 if m.node(a)["label"] == "LITERAL" and m.code(a).startswith('"')), 1)
+
+
+def result_is_tested(m, call):
+    """Does the caller look at the result: in a condition, or by handing it to its own caller?"""
+    root = directly_in_condition(m, call)
+    if root is not None:
+        return True
+    parent, child = m.value_parent(call)
+    if parent is None:
+        return False
+    if m.node(parent)["label"] == "RETURN":
+        return True
+    if m.node(parent).get("name") != ASSIGNMENT or m.arguments(parent)[1] != child:
+        return False
+    lhs = m.arguments(parent)[0]
+    var = m.node(lhs).get("name") if m.node(lhs)["label"] == "IDENTIFIER" else norm(m.code(lhs))
+    uses = _flow(m, lhs, var) or _later_uses(m, parent, var)
+    return any(m.enclosing_condition(u) is not None or m.node(u)["label"] == "RETURN"
+               or any(m.node(a)["label"] == "RETURN" for a in m.ancestors(u)) for u in uses)
 
 
 RISKY_USES = {"an index", "a size or argument", "a loop bound", "arithmetic"}
@@ -459,8 +715,8 @@ def _statement_of(m, nid):
     return node
 
 
-def _passed_to_checking_callee(m, use, lookup):
-    """If the use is an argument of a call to a function that checks that parameter itself,
+def _passed_to_checking_callee(m, use, lookup, want):
+    """If the use is an argument of a call to a function that rejects the same values itself,
     return a description of that check."""
     child, parent = use, m.parent.get(use)
     while parent is not None and m.is_transparent(parent):
@@ -470,51 +726,114 @@ def _passed_to_checking_callee(m, use, lookup):
     name = m.node(parent).get("name")
     callee = lookup(name) if lookup else None
     index = m.node(child).get("arg_index", 0) - 1
-    if callee is None or index < 0:
+    if callee is None or index < 0 or want is None:
         return None
-    found = callee_checks(callee, index, lookup)
-    return f"{name} checks it (`{found['condition']}`, {found['file']}:{found['line']})" if found else None
+    found = callee_checks(callee, index, [want], lookup)
+    if found is None or found["strength"] != "same" and not result_is_tested(m, parent):
+        return None
+    return f"{name} checks it (`{found['condition']}`, {found['file']}:{found['line']})"
 
 
 # ---------------------------------------------------------------- type II
 
+CALLEE_DEPTH = 4
 
-def callee_checks(callee, index, lookup=None, depth=3):
-    """Callee summary: does the callee check its parameter at index itself, before using it?
 
-    Returns the condition that does, or None. When it does, callers need no check of their own
-    (e.g. gdImageSetPixel handles any color value itself). A callee that only hands the
-    parameter on (`consume(a, n) { return filter_consume(a->f, n); }`) is followed, with
-    lookup, up to depth calls down.
+def callee_checks(callee, index, requirements, lookup=None, depth=CALLEE_DEPTH):
+    """Callee summary: does the callee reject what the fix rejects, on its parameter at index,
+    before using it? An unrelated check of the parameter doesn't count.
+
+    Returns the condition with its strength, or None. "same": the failing values are shown to be
+    impossible at every use. "direction": the callee gives up on too large (or too small) values
+    too, but at its own limit, so its caller has to look at the result. A callee that only hands
+    the parameter on (`consume(a, n) { return filter_consume(a->f, n); }`) is followed.
     """
-    params = [p for p in callee.parameters if p.get("index") == index + 1]
-    if not params:
-        return None
-    name = params[0]["name"]
+    name = next((p["name"] for p in callee.parameters if p.get("index") == index + 1), None)
+    if name is None or not requirements or \
+            any(r.kind != "value" for r in requirements):
+        return None  # a parameter can't show that its value was cut down before the call
+    v = values.of(callee, lookup)
     uses = [n for n, node in callee.nodes.items()
             if node["label"] == "IDENTIFIER" and node.get("name") == name
-            and callee.enclosing_condition(n) is None and (n in callee.succ or n in callee.pred)]
-    for point, root in all_branch_points(callee):
-        if uses and name in {callee.node(d).get("name") for d in callee.descendants(point)} \
-                and all(guards(callee, point, u) for u in uses):
-            return {"condition": callee.code(root), "line": callee.node(root).get("line"),
-                    "function": callee.name, "file": callee.file}
-    if lookup is None or depth <= 1:
+            and callee.enclosing_condition(n) is None and (n in callee.succ or n in callee.pred)
+            and not _only_reported(callee, n)]
+    if not uses:
         return None
-    # handed on unchanged as an argument to every use: the next function's check counts
-    passed = []
-    for u in uses:
-        parent = callee.parent.get(u)
-        if parent is None or callee.node(parent)["label"] != "CALL" or callee.is_operator(parent):
+    result = None
+    for use in uses:
+        found = _use_protected(callee, v, use, requirements)
+        if found is None:
+            found = _handed_on(callee, use, requirements, lookup, depth)
+        if found is None:
             return None
-        passed.append((callee.node(parent).get("name"), callee.arguments(parent).index(u)
-                       if u in callee.arguments(parent) else None))
-    for next_name, next_index in set(passed):
-        inner = lookup(next_name) if next_index is not None else None
-        found = inner and callee_checks(inner, next_index, lookup, depth - 1)
-        if not found:
+        if result is None or found["strength"] == "direction":
+            result = found
+    return result
+
+
+def _only_reported(m, use):
+    return any(m.node(a)["label"] == "CALL" and not m.is_operator(a)
+               and csyntax.is_reporting(m.node(a).get("name")) for a in m.ancestors(use))
+
+
+def _use_protected(callee, v, use, requirements):
+    at, strength = callee.cfg_node(use), "same"
+    for requirement in requirements:
+        failure = requirement.failure(callee, use)
+        if failure is not None and v.excluded(use, at, failure):
+            continue
+        if requirement.operator not in ("<", "<=", ">", ">=") or \
+                not _rejected_somewhere(callee, v, use, at, requirement):
             return None
-    return found if passed else None
+        strength = "direction"
+    point = next(((p, root) for p, root in all_branch_points(callee)
+                  if callee.node(use).get("name") in {callee.node(d).get("name")
+                                                      for d in callee.descendants(p)}
+                  and guards(callee, p, at)), None)
+    if point is None:
+        return None  # shown by the type alone; that is about the value, not a check
+    return {**_shown(callee, point[1]), "function": callee.name, "file": callee.file,
+            "strength": strength}
+
+
+def _rejected_somewhere(callee, v, use, at, requirement):
+    """A check with the fix's direction at some limit, outside loop conditions."""
+    text = v.text(use)
+    return any(v.text(f.left) == text and requirement.operator in RULES_OUT[f.operator]
+               and f.operator not in ("==", "!=") and f.right != 0
+               and not _in_loop_condition(callee, f.node)
+               for w in v._region(at, {text})[1] for f in v.facts(use, at, w, v._region(at, {text})[0]))
+
+
+def _in_loop_condition(m, node):
+    found = m.enclosing_condition(node)
+    return found is not None and _is_loop_condition(m, found[1])
+
+
+def _handed_on(callee, use, requirements, lookup, depth):
+    """The check of the function the parameter is passed on to, unchanged."""
+    child, parent = use, callee.parent.get(use)
+    while parent is not None and callee.is_transparent(parent):
+        child, parent = parent, callee.parent.get(parent)
+    if lookup is None or depth <= 1 or parent is None or \
+            callee.node(parent)["label"] != "CALL" or callee.is_operator(parent):
+        return None
+    args = callee.arguments(parent)
+    targets = getattr(lookup, "all", lambda n: [lookup(n)])(callee.node(parent).get("name"))
+    if child not in args or not targets or None in targets:
+        return None
+    result = None
+    for target in targets:  # a function pointer: every function it may hold has to check
+        if target.name == callee.name:
+            return None
+        found = callee_checks(target, args.index(child), requirements, lookup, depth - 1)
+        if found is None:
+            return None
+        if found["strength"] == "direction" and not result_is_tested(callee, parent):
+            return None
+        if result is None or found["strength"] == "direction":
+            result = found
+    return result
 
 
 def arg_shape(m, arg):
@@ -548,63 +867,200 @@ def variable_factors(m, arg):
     return best
 
 
-def check_arguments(m, call, pattern, callee=None):
-    """Are the arguments the fix checks protected by a check before this call?"""
-    args = m.arguments(call)
+SHAPE_NAMES = {"*": "<operator>.multiplication", "+": "<operator>.addition",
+               "-": "<operator>.subtraction", "<<": "<operator>.shiftLeft"}
+# functions that write as many bytes as they are told: (destination, size)
+SIZED_WRITES = {"memset": (0, 2), "memcpy": (0, 2), "memmove": (0, 2), "strncpy": (0, 2),
+                "snprintf": (0, 1), "vsnprintf": (0, 1)}
+
+
+def _checked_parts(m, arg, wanted):
+    """The values inside an argument the fix would check: `n - 1` -> n, `w * h * 4` -> w, h."""
+    parts = []
+    for shape in wanted:
+        for d in m.descendants(arg):
+            if m.node(d).get("name") != SHAPE_NAMES[shape] or \
+                    m.node(m.parent.get(d, d)).get("name") == SHAPE_NAMES[shape] and d != arg:
+                continue
+            operands, stack = [], [d]
+            while stack:
+                x = stack.pop()
+                if m.node(m.strip(x)).get("name") == SHAPE_NAMES[shape]:
+                    args = m.arguments(m.strip(x))
+                    stack.extend(args if shape in "*+" else args[:1])
+                else:
+                    operands.append(x)
+            parts += [o for o in operands if not m.is_constant(o)]
+    return parts
+
+
+def _guard_is_enough(m, call, arg, critical, requirements, v):
+    """Is every failure the fix rejects shown to be impossible for this argument?"""
+    if not requirements:
+        return False
+    return all(_requirement_met(m, call, arg, set(critical.get("shape", [])), r, v)
+               for r in requirements)
+
+
+def _requirement_met(m, call, arg, wanted, requirement, v):
     target = m.cfg_node(call)
-    results, missing = [], []
+    if requirement.kind == "fits":
+        return v.fits_size(arg, target)
+    parts = _checked_parts(m, arg, wanted)
+    if requirement.kind == "predicate":
+        return _same_helper_guards(m, call, parts or [arg], requirement, v)
+    failure = requirement.failure(m, call)
+    if failure is None:
+        return False
+    if v.excluded(arg, target, failure):
+        return True
+    if requirement.product:
+        return v.product_excluded(arg, target, failure)
+    # A limit on each factor of a product is no limit on the product.
+    if not parts or "*" in wanted and requirement.operator in (">", ">="):
+        return False
+    return all(v.excluded(p, target, failure) for p in parts)
+
+
+def _same_helper_guards(m, call, parts, requirement, v):
+    """`if (overflows(w, 4)) return;`: the helper the fix used, on a value of this argument."""
+    target = m.cfg_node(call)
+    texts = {v.text(p) for p in parts}
+    for point, root in all_branch_points(m):
+        for d in m.descendants(root):
+            if m.node(d)["label"] == "CALL" and m.node(d).get("name") in requirement.names | {
+                    requirement.text} and texts & {v.text(a) for a in m.arguments(d)} \
+                    and guards(m, point, target):
+                return True
+    return False
+
+
+def _fits_destination(m, call, index, arg, v):
+    """`char buf[64]; memset(buf, 0, MIN(n, sizeof(buf)))`: the size stays within the buffer."""
+    place = SIZED_WRITES.get(m.node(call).get("name"))
+    if place is None or place[1] != index:
+        return False
+    destination = m.strip(m.arguments(call)[place[0]])
+    if m.node(destination)["label"] != "IDENTIFIER":
+        return False
+    declared = m.node(destination).get("type") or ""
+    size = type_size(declared) if declared.endswith("]") else None
+    low, high = v.range(arg, m.cfg_node(call))
+    return size is not None and low >= 0 and high <= size
+
+
+def check_arguments(m, call, pattern, callee=None, lookup=None):
+    """Are the arguments the fix checks protected by a sufficient check before this call?"""
+    args = m.arguments(call)
+    results = []
     for critical in pattern["critical_args"]:
         index = critical["index"]
         if index >= len(args):
             return Verdict("skip", "arity-mismatch", detail=f"call has {len(args)} arguments")
-        arg = args[index]
-        if m.is_constant(arg):
-            results.append({"index": index, "code": m.code(arg), "status": "constant"})
-            continue
-        wanted = set(critical.get("shape", []))
-        if wanted and not wanted & arg_shape(m, arg) or \
-                "*" in wanted and variable_factors(m, arg) < min(critical.get("factors", 1), 2):
-            results.append({"index": index, "code": m.code(arg), "status": "other-shape"})
-            continue
-        terms, from_parameter = argument_terms(m, arg)
-        guard = None
-        for point, root in all_branch_points(m):
-            if all_terms(m, point) & terms and guards(m, point, target):
-                guard = {"condition": m.code(root), "line": m.node(root).get("line")}
-                break
-        entry = {"index": index, "code": m.code(arg), "status": "guarded" if guard else "unguarded"}
-        if guard:
-            entry["guard"] = guard
-        if from_parameter:
-            entry["from_parameter"] = from_parameter
-        results.append(entry)
-        if not guard:
-            missing.append(entry)
-    if all(r["status"] in ("constant", "other-shape") for r in results):
-        status = "constant" if all(r["status"] == "constant" for r in results) else "other-shape"
+        results.append(_check_argument(m, call, args[index], pattern, critical, callee, lookup))
+    statuses = {r["status"] for r in results}
+    if statuses <= {"constant", "other-shape"}:
+        status = "constant" if statuses == {"constant"} else "other-shape"
         return Verdict("skip", status, arguments=results,
                        detail="the checked arguments are constants" if status == "constant"
                        else "the arguments don't have the arithmetic the fix guarded")
-    if missing:
-        return Verdict("finding", "missing-guard", arguments=results,
+    reasons = [r["handled_by"] for r in results if "handled_by" in r]
+    if "unguarded" in statuses:
+        missing = [r for r in results if r["status"] == "unguarded"]
+        return Verdict("finding", "missing-guard", arguments=results, guard_status="none",
                        detail="no check before the call on " + ", ".join(f"`{e['code']}`" for e in missing))
-    return Verdict("ok", "guarded", arguments=results)
+    if "unproven" in statuses:
+        unproven = next(r for r in results if r["status"] == "unproven")
+        return Verdict("weak", "guard-unproven", arguments=results, guard_status="unknown",
+                       detail=f"`{unproven['guard']['condition']}` checks `{unproven['code']}`, but is "
+                              "not shown to reject everything the fix rejects"
+                              + (" (possible values: {} to {})".format(*unproven["possible"])
+                                 if "possible" in unproven else ""))
+    if "callee" in statuses:
+        return Verdict("skip", "callee-checks", arguments=results, guard_status="sufficient",
+                       handled_by=reasons[0], detail=reasons[0])
+    if "guarded" in statuses:
+        return Verdict("ok", "guarded", arguments=results, guard_status="sufficient",
+                       **({"handled_by": reasons[0]} if reasons else {}))
+    return Verdict("ok", "safe-value", arguments=results, guard_status="none",
+                   handled_by=reasons[0], detail=reasons[0])
+
+
+def _check_argument(m, call, arg, pattern, critical, callee, lookup):
+    index, target = critical["index"], m.cfg_node(call)
+    entry = {"index": index, "code": m.code(arg)}
+    if m.is_constant(arg):
+        return {**entry, "status": "constant"}
+    wanted = set(critical.get("shape", []))
+    if wanted and not wanted & arg_shape(m, arg) or \
+            "*" in wanted and variable_factors(m, arg) < min(critical.get("factors", 1), 2):
+        return {**entry, "status": "other-shape"}
+    terms, from_parameter = argument_terms(m, arg)
+    if from_parameter:
+        entry["from_parameter"] = from_parameter
+    guard = next((_shown(m, root) for point, root in all_branch_points(m)
+                  if tested_terms(m, point) & terms and guards(m, point, target)), None)
+    if guard:
+        entry["guard"] = guard
+    v = values.of(m, lookup)
+    requirements = rules.argument_requirements(pattern, critical, m.constants)
+    if _guard_is_enough(m, call, arg, critical, requirements, v):
+        if guard:
+            return {**entry, "status": "guarded"}
+        return {**entry, "status": "safe", "handled_by": _why_safe(m, arg, target, requirements, v)}
+    same = _fix_repeated(m, target, pattern, critical)
+    if same:
+        return {**entry, "status": "guarded", "guard": same}
+    if _fits_destination(m, call, index, arg, v):
+        return {**entry, "status": "safe",
+                "handled_by": "the size is never larger than the destination buffer"}
+    inside = callee_checks(callee, index, requirements, lookup) if callee is not None else None
+    if inside and (inside["strength"] == "same" or result_is_tested(m, call)):
+        where = f"{callee.name} checks it" + (
+            "" if inside["function"] == callee.name else f" in {inside['function']}")
+        return {**entry, "status": "callee",
+                "handled_by": f"{where}: `{inside['condition']}` ({inside['file']}:{inside['line']})"
+                + ("" if inside["strength"] == "same" else ", and the caller tests the result")}
+    if not guard:
+        return {**entry, "status": "unguarded"}
+    left = v.range(arg, target)
+    if values.ANYTHING[0] < left[0] and left[1] < values.ANYTHING[1]:
+        entry["possible"] = list(left)
+    return {**entry, "status": "unproven"}
+
+
+def _fix_repeated(m, target, pattern, critical):
+    """An `if` around or before the call that is the fix's own condition."""
+    inside = (pattern.get("guard") or {}).get("kind") == "enclosing"
+    for root, ctrl in m.condition_of.items():
+        points = branch_points(m, root)
+        if m.node(ctrl).get("control") != "IF" or not points or \
+                not m.dominates(min(points, key=lambda p: len(m.dominators().get(p, ()))), target) or \
+                not rules.same_check(pattern, critical, m.code(root)):
+            continue
+        in_body = any(a == ctrl for a in m.ancestors(target))
+        last = max(points, key=lambda p: len(m.dominators().get(p, ())))
+        taken = values.of(m).truth_edge(last, root)
+        if in_body == inside and (inside or not _reaches(m, taken, target, avoid=last)):
+            return _shown(m, root)
+    return None
+
+
+def _why_safe(m, arg, target, requirements, v):
+    if any(r.kind == "fits" for r in requirements):
+        return "the value's type fits the parameter and nothing cut it down before"
+    if all(r.number is not None and v.in_range(arg, target, values.Failure(r.operator, r.number))
+           for r in requirements):
+        low, high = v.range(arg, target)
+        return f"the value can only be {low} to {high}"
+    return "an equal value is checked before"
 
 
 def check(m, call, pattern, callee=None, lookup=None):
     """Check one call site. callee is the callee's own graph if the project defines it;
     lookup(name) gives the graph of other functions the project defines, if exported."""
     if pattern["type"] == "II":
-        if callee is not None:
-            checked_inside = {c["index"]: callee_checks(callee, c["index"], lookup)
-                              for c in pattern["critical_args"]}
-            if all(checked_inside.values()):
-                first = next(iter(checked_inside.values()))
-                where = "itself" if first["function"] == callee.name else f"in {first['function']}"
-                return Verdict("skip", "callee-checks",
-                               detail=f"{callee.name} checks it {where}: `{first['condition']}` "
-                                      f"({first['file']}:{first['line']})")
-        return check_arguments(m, call, pattern)
+        return check_arguments(m, call, pattern, callee, lookup)
     if pattern["check"]["value"]["kind"] == "output":
         return check_output(m, call, pattern, lookup)
     return check_return(m, call, pattern, lookup)

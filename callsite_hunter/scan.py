@@ -10,11 +10,12 @@ patterns learned in stage 2.
 import hashlib
 import json
 import logging
+import re
 import shutil
 import subprocess
 from collections import Counter
 
-from . import csyntax, git, graph, match
+from . import csyntax, git, graph, match, values
 from .backends import joern
 
 log = logging.getLogger(__name__)
@@ -60,6 +61,40 @@ def build_graph(workspace, commit, callees, refresh=False):
     return exported
 
 
+class Definitions:
+    """The project's own functions by name. A call through a pointer goes by the member's name;
+    all() gives every function assigned to that member (None for one we have no graph of)."""
+
+    def __init__(self, pointers=None):
+        self.methods, self.pointers = {}, pointers or {}
+
+    def add(self, m):  # a function may be defined twice (#ifdef variants): keep the biggest
+        if m.name not in self.methods or len(m.nodes) > len(self.methods[m.name].nodes):
+            self.methods[m.name] = m
+
+    def __call__(self, name):
+        return self.methods.get(name)
+
+    def all(self, name):
+        if name in self.methods:
+            return [self.methods[name]]
+        return [self.methods.get(n) for n in sorted(self.pointers.get(name, ()))]
+
+
+POINTER_RE = re.compile(r"(?:\.|->)\s*(\w+)\s*=\s*&?\s*(\w+)\s*;")
+
+
+def pointer_targets(src, functions):
+    """Struct member -> functions assigned to it (`h->read = read_file;`) in a source tree."""
+    targets = {}
+    for path in sorted(src.rglob("*")):
+        if path.suffix.lower() in csyntax.SOURCE_SUFFIXES and path.is_file():
+            for member, value in POINTER_RE.findall(path.read_text(errors="replace")):
+                if value in functions:
+                    targets.setdefault(member, set()).add(value)
+    return targets
+
+
 def scan(workspace, refresh=False):
     """Match every call of a pattern's callee. Big projects export hundreds of MB of graph, so
     callers are read and matched one at a time; only callee definitions stay in memory."""
@@ -76,6 +111,12 @@ def scan(workspace, refresh=False):
     exits_path = workspace.select_dir / "exits.json"
     exits = set(json.loads(exits_path.read_text())) if exits_path.exists() else set()
     exits |= csyntax.DEFAULT_EXITS
+    types = values.read_types(workspace.scan_dir / "src")
+    definitions = Definitions(pointer_targets(workspace.scan_dir / "src", types.returns))
+
+    def prepare(m):
+        m.constants, m.exits, m.types = constants, exits, types
+        return m
 
     # pass 1: keep the definitions (callees and what they hand parameters on to); note which
     # functions the type I callees' values are handed to
@@ -84,14 +125,14 @@ def scan(workspace, refresh=False):
         calling = any(m.calls(c) for c in callees)
         if m.name in callees or not calling:
             kept.append(m)
+            for call in m.calls():  # pointers: which functions may this be?
+                handed |= definitions.pointers.get(m.node(call).get("name"), set())
         if calling:
-            handed |= _handed_to(m, type_one)
-    other = load_definitions(workspace, commit, sorted(handed - {m.name for m in kept}))
-    definitions = {}
-    for m in kept + other:  # a function may be defined twice (#ifdef variants): keep the biggest
-        m.constants, m.exits = constants, exits
-        if m.name not in definitions or len(m.nodes) > len(definitions[m.name].nodes):
-            definitions[m.name] = m
+            handed |= _handed_to(m, type_one) | _helpers_in_conditions(m, types)
+        for pattern in patterns:
+            _note_result_test(prepare(m), pattern)
+    for m in kept + load_definitions(workspace, commit, sorted(handed - {m.name for m in kept})):
+        definitions.add(prepare(m))
 
     # pass 2: match the callers
     sites, counts = [], {p["id"]: Counter() for p in patterns}
@@ -99,11 +140,11 @@ def scan(workspace, refresh=False):
     for m in graph.iterate(exported):
         if not any(m.calls(c) for c in callees):
             continue
-        m.constants, m.exits = constants, exits
+        prepare(m)
         for pattern in patterns:
-            callee = definitions.get(pattern["callee"])
+            callee = definitions(pattern["callee"])
             for call in m.calls(pattern["callee"]):
-                verdict = match.check(m, call, pattern, callee, definitions.get)
+                verdict = match.check(m, call, pattern, callee, definitions)
                 counts[pattern["id"]][verdict["verdict"]] += 1
                 sites.append({
                     "pattern": pattern["id"], "cve": pattern["cve"], "type": pattern["type"],
@@ -128,6 +169,17 @@ def scan(workspace, refresh=False):
                                         c["weak"], c["skip"]))) + "\n"
                   for pid, t, callee, c in summary))
     return commit, summary, findings
+
+
+def _note_result_test(m, pattern):
+    """A test of the call's own result protects the values it writes, unless the fixed function
+    had that test all along: then the bug was there in spite of it (CVE-2016-10168)."""
+    if pattern["type"] != "I" or pattern["check"]["value"]["kind"] != "output" or \
+            not _learned_from(pattern, m):
+        return
+    calls = m.calls(pattern["callee"])
+    if calls:
+        pattern["check"]["result_test_helps"] = not any(match.result_is_tested(m, c) for c in calls)
 
 
 def _handed_to(m, callees):
@@ -156,6 +208,19 @@ def _handed_to(m, callees):
     return names
 
 
+def _helpers_in_conditions(m, types):
+    """The project's functions whose result a condition tests, with an argument that isn't just
+    the object at hand: `if (overflows(w, h)) return;` may check w and h for us."""
+    names = set()
+    for root in m.condition_of:
+        for d in m.descendants(root):
+            n = m.node(d)
+            if n["label"] == "CALL" and not m.is_operator(d) and n.get("name") in types.returns \
+                    and match.HELPER_RE.search(n["name"]):
+                names.add(n["name"])
+    return names
+
+
 MIN_DEVIANTS = 5
 MIN_JUDGED = 10  # with fewer judged call sites there is no "usual" way to call the callee
 
@@ -163,17 +228,20 @@ MIN_JUDGED = 10  # with fewer judged call sites there is no "usual" way to call 
 def _deviance(sites, pattern, counts):
     """Bugs are deviant behaviour (Engler et al., SOSP 2001): a rule the fix teaches is a rule
     for this callee only if most of its call sites follow it. When most break it, the fix was
-    about something specific to its own site, and the other "findings" are not deviations."""
-    deviants = counts["finding"] + counts["weak"]
-    if deviants < MIN_DEVIANTS or counts["ok"] + deviants < MIN_JUDGED or counts["ok"] >= deviants:
+    about something specific to its own site, and the other "findings" are not deviations.
+    A site with a guard we can't judge counts as following: somebody saw the need for one."""
+    own = [s for s in sites if s["pattern"] == pattern["id"]]
+    unsure = [s for s in own if s["verdict"] == "weak" and s.get("guard_status") == "unknown"]
+    deviants = [s for s in own if s["verdict"] in ("finding", "weak") and s not in unsure]
+    follow, broken = counts["ok"] + len(unsure), len(deviants)
+    if broken < MIN_DEVIANTS or follow + broken < MIN_JUDGED or follow >= broken:
         return
-    for site in sites:
-        if site["pattern"] == pattern["id"] and site["verdict"] in ("finding", "weak"):
-            site["original"] = {"verdict": site["verdict"], "status": site["status"]}
-            site.update(verdict="skip", status="not-a-rule",
-                        detail=f"only {counts['ok']} of {counts['ok'] + deviants} call sites follow this "
-                               f"rule, so missing it is not a deviation here ({site.get('detail', '')})")
-    counts["skip"] += deviants
+    for site in deviants + unsure:
+        site["original"] = {"verdict": site["verdict"], "status": site["status"]}
+        site.update(verdict="skip", status="not-a-rule",
+                    detail=f"only {follow} of {follow + broken} call sites follow this "
+                           f"rule, so missing it is not a deviation here ({site.get('detail', '')})")
+    counts["skip"] += broken + len(unsure)
     counts["finding"] = counts["weak"] = 0
 
 

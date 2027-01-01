@@ -90,18 +90,24 @@ DEFINE_RE = re.compile(r"^[ \t]*#[ \t]*define[ \t]+([A-Za-z_]\w*)[ \t]+([^\n]*?)
                        re.MULTILINE)
 
 
+CONST_RE = re.compile(r"^[ \t]*static[ \t]+const[ \t]+[\w \t]+?[ \t](\w+)[ \t]*=[ \t]*([^;\n{]+);",
+                      re.MULTILINE)
+
+
 def constant_macros(src_dir):
-    """Macros #defined to a number or arithmetic on numbers, with their values:
-    `#define gdMaxColors 256` -> {"gdMaxColors": 256}."""
+    """Names with one fixed value in the whole project: macros #defined to a number or to
+    arithmetic on numbers, and `static const` numbers. `#define gdMaxColors 256` ->
+    {"gdMaxColors": 256}. A name with different values in different files has none."""
     from ..constants import evaluate
-    values = {}
+    values, different = {}, set()
     for path in src_dir.rglob("*"):
         if path.suffix.lower() in SOURCE_SUFFIXES and path.is_file():
-            for name, body in DEFINE_RE.findall(path.read_text(errors="replace")):
+            code = path.read_text(errors="replace")
+            for name, body in DEFINE_RE.findall(code) + CONST_RE.findall(code):
                 value = evaluate(body)
-                if value is not None:
-                    values.setdefault(name, value)
-    return values
+                if value is not None and values.setdefault(name, value) != value:
+                    different.add(name)
+    return {name: value for name, value in values.items() if name not in different}
 
 
 def export(cpg_path, callees, out_path, log_path, mode="callers"):
