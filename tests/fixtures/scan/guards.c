@@ -103,3 +103,10 @@ void char_other_tested(const byte *p) { int c = read_char(p); if (c == 9) use(1)
 void char_class_tested(const byte *p) { int c = read_char(p); if (is_blank(c)) return; use(c); }
 void char_bit_tested(const byte *p) { int c = read_char(p); if ((c & 1) == 0) return; use(c); }
 void count_in_table(const byte *p, int *table) { size_t n = read_count(p); use(*(table + n)); }
+
+/* checks inside the callee that say nothing about the product the fix limits */
+#define ANY_SIZE 0x7fffffffffffffff
+int grid(char *b, size_t w, size_t h) { if (w > 4000 || h > 4000) return -1; fill(b, w * h); return 0; }
+int roomy(char *b, size_t n) { if (n > ANY_SIZE) return -1; fill(b, n); return 0; }
+int call_grid(char *b, size_t w, size_t h) { if (grid(b, w, h) < 0) return -1; return 0; }
+int call_roomy(char *b, size_t n) { if (roomy(b, n) < 0) return -1; return 0; }

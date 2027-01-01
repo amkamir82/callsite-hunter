@@ -902,13 +902,16 @@ def _only_reported(m, use):
 
 
 def _use_protected(callee, v, use, requirements):
-    at, strength = callee.cfg_node(use), "same"
+    at, strength, limit = callee.cfg_node(use), "same", None
     for requirement in requirements:
         failure = requirement.failure(callee, use)
         if failure is not None and v.excluded(use, at, failure):
             continue
-        if requirement.operator not in ("<", "<=", ">", ">=") or \
-                not _rejected_somewhere(callee, v, use, at, requirement):
+        # A limit on one factor (`w > 9`) is none on the product the fix limits (`w * h > size`).
+        if requirement.operator not in ("<", "<=", ">", ">=") or requirement.product:
+            return None
+        limit = _rejected_somewhere(callee, v, use, at, requirement)
+        if limit is None:
             return None
         strength = "direction"
     point = next(((p, root) for p, root in all_branch_points(callee)
@@ -917,17 +920,25 @@ def _use_protected(callee, v, use, requirements):
                   and guards(callee, p, at)), None)
     if point is None:
         return None  # shown by the type alone; that is about the value, not a check
-    return {**_shown(callee, point[1]), "function": callee.name, "file": callee.file,
+    return {**_shown(callee, limit or point[1]), "function": callee.name, "file": callee.file,
             "strength": strength}
 
 
 def _rejected_somewhere(callee, v, use, at, requirement):
-    """A check with the fix's direction at some limit, outside loop conditions."""
-    text = v.text(use)
-    return any(v.text(f.left) == text and requirement.operator in RULES_OUT[f.operator]
-               and f.operator not in ("==", "!=") and f.right != 0
-               and not _in_loop_condition(callee, f.node)
-               for w in v._region(at, {text})[1] for f in v.facts(use, at, w, v._region(at, {text})[0]))
+    """The condition of a check with the fix's direction at some limit, outside loop conditions. A
+    limit no real size reaches (`n > SSIZE_MAX`) only keeps the value inside its type."""
+    region, writes = v._region(at, {v.text(use)})
+    for write in writes:
+        for f in v.facts(use, at, write, region):
+            if v.text(f.left) != v.text(use) or f.operator in ("==", "!=") or f.right == 0 \
+                    or requirement.operator not in RULES_OUT[f.operator] \
+                    or _in_loop_condition(callee, f.node):
+                continue
+            low, high = v.range(f.right, at)
+            if low != high or abs(low) < 2 ** 31 - 1:
+                found = callee.enclosing_condition(f.node)
+                return found[1] if found else f.node
+    return None
 
 
 def _in_loop_condition(m, node):

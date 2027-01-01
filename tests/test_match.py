@@ -61,9 +61,9 @@ class MatchTest(unittest.TestCase):
         joern.parse(src, cls.tmp / "cpg.bin", cls.tmp / "joern.log")
         joern.export(cls.tmp / "cpg.bin", ["gdGetBuf", "gdGetWord", "gdMalloc", "sscanf", "create",
                                             "fill", "get", "store_limit", "store_same", "store_null",
-                                            "store_by_pointer", "too_large", "too_large_loose", "reserve",
-                                            "memcpy", "read_count", "read_char", "small_only", "one_unknown",
-                                            "in_table", "shared_function"],
+                                            "store_by_pointer", "grid", "roomy", "too_large",
+                                            "too_large_loose", "reserve", "memcpy", "read_count", "read_char",
+                                            "small_only", "one_unknown", "in_table", "shared_function"],
                      cls.tmp / "graph.jsonl", cls.tmp / "joern.log")
         cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.jsonl")}
         constants = joern.constant_macros(src)
@@ -213,6 +213,11 @@ class MatchTest(unittest.TestCase):
         self.assertGuard("call_limit_tested", rule("store_limit"), "skip", "sufficient", "caller tests")
         self.assertGuard("call_limit_untested", rule("store_limit"), "finding", "none")
         self.assertGuard("call_null", rule("store_null"), "finding", "none")  # an unrelated check
+        # a limit as wide as the type, and a limit on a factor of the product the fix limits
+        self.assertGuard("call_roomy", rule("roomy"), "finding", "none")
+        product = {**fill_rule("(x->w * x->h > size_of(f))", callee="grid"), "critical_args": [
+            {"index": 1, "checked": ["x->w"], "shape": []}, {"index": 2, "checked": ["x->h"], "shape": []}]}
+        self.assertGuard("call_grid", product, "finding", "none")
         self.assertGuard("call_pointer", rule("store_by_pointer", 2), "skip", "sufficient", "store_limit")
 
     def test_result_protects_outputs(self):
