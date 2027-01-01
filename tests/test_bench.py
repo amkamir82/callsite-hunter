@@ -148,11 +148,20 @@ class GateTest(unittest.TestCase):
         self.assertEqual((row["pass"], row["reason"]), (False, "skipped before: passed-on"))
 
     def test_site_not_found(self):
-        self.assertEqual(gate("other(b);", CHECKED)["reason"], "site not found before: not-in-source")
+        row = gate("other(b);", CHECKED)
+        self.assertEqual((row["outcome"], row["reason"]),
+                         ("untested", "site not found before: not-in-source"))
         versions = {"before": version("read_it(b, n);", name="unrelated"), "after": version(CHECKED)}
         versions["before"].methods.clear()
         row = bench.gate_rule(RULE, places("read_it(b, n);", CHECKED), versions, "a.c")
-        self.assertEqual(row["reason"], "site not found before: not-in-graph")
+        self.assertEqual((row["outcome"], row["reason"]), ("untested", "site not found before: not-in-graph"))
+
+    def test_a_missing_site_does_not_hide_a_judged_one(self):
+        call = {"line": 3, "text": "read_it(b, n)"}
+        rule = {**RULE, "examples": [{"function": "gone", "call": call}, {"function": "load", "call": call}]}
+        self.assertEqual(gate("read_it(b, n);", CHECKED, rule)["outcome"], "pass")
+        row = gate("use(read_it(b, n));", CHECKED, rule)
+        self.assertEqual((row["outcome"], row["reason"]), ("fail", "skipped before: passed-on"))
 
     def test_one_site_still_flagged_fails_the_rule(self):
         call = {"text": "read_it(b, n)"}
@@ -279,6 +288,12 @@ class RunTest(unittest.TestCase):
 
         again = self.run_bench()
         self.assertEqual(again, (gate, cross, 0))  # nothing changed: the graphs are reused
+
+    def test_rules_are_learned_again_when_fixes_change(self):
+        self.run_bench()
+        info = self.inputs.collect_dir / "analyzer" / "final" / "CVE-2" / "info.json"
+        info.unlink()
+        self.assertEqual([r["cve"] for r in self.run_bench()[0]], ["CVE-1"])
 
     def test_exporter_change_rebuilds(self):
         self.run_bench()

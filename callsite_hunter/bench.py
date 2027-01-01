@@ -30,8 +30,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import constants, csyntax, git, graph, match
+from . import select as select_stage
 from .backends import joern
-from .select import fix_functions, select
 
 log = logging.getLogger(__name__)
 
@@ -360,32 +360,37 @@ def reason(before, after):
 
 
 def gate_rule(rule, places, versions, file):
-    """One gate row. A rule passes when it flags a repaired call before the fix and none of its
-    repaired calls after it."""
+    """One gate row. Its outcome is
+      pass      a repaired call is flagged before the fix, and none is flagged after it
+      fail      the repaired calls were judged on both sides, and the rule does not do that
+      untested  no repaired call could be found on both sides, so nothing is known about the rule
+    """
     sites = []
     for function, before_place, after_place in places:
         before = judge(versions["before"], file, before_place, rule)
         after = judge(versions["after"], file, after_place, rule)
         sites.append({"function": function, "before": before, "after": after,
                       "reason": reason(before, after)})
-    loud = [s for s in sites if s["after"]["verdict"] in FLAGGED]
-    good = [s for s in sites if s["reason"] == "pass"]
-    if loud:
-        shown = loud[0]
-    elif good:
-        shown = good[0]
+    judged = [s for s in sites if "missing" not in (s["before"]["verdict"], s["after"]["verdict"])]
+    loud = [s for s in judged if s["after"]["verdict"] in FLAGGED]
+    good = [s for s in judged if s["reason"] == "pass"]
+    if loud or good:
+        shown = (loud or good)[0]
     else:  # the most common failure, first one on a tie
-        common = Counter(s["reason"] for s in sites).most_common(1)[0][0]
+        common = Counter(s["reason"] for s in judged or sites).most_common(1)[0][0]
         shown = next(s for s in sites if s["reason"] == common)
+    outcome = "untested" if not judged else "pass" if good and not loud else "fail"
     return {"rule": rule["id"], "rule_hash": rule_hash(rule), "cve": rule["cve"], "type": rule["type"],
             "callee": rule["callee"], "file": file, "commit": rule["commit"],
-            "pass": bool(good) and not loud, "reason": shown["reason"],
+            "outcome": outcome, "pass": outcome == "pass", "reason": shown["reason"],
             "before": shown["before"], "after": shown["after"],
             "sites_passed": len(good), "sites_total": len(sites), "sites": sites}
 
 
 def rule_hash(rule):
-    """Changes when the rule does, so a reader can tell that a gate result is about this rule."""
+    """Identifies the exact rule a gate row is about. It covers every field of the rule as stored
+    in patterns.json except `id`, lines and examples included, whatever the order of the keys. It
+    does not cover match.py: after a change to matching, run the benchmark again."""
     return _sha(json.dumps({k: v for k, v in rule.items() if k != "id"}, sort_keys=True))
 
 
@@ -409,7 +414,7 @@ class Fix:
     def __init__(self, folder, rules):
         self.rules = rules
         self.functions, files = [], {}
-        for info, function, pre, post in fix_functions(folder):
+        for info, function, pre, post in select_stage.fix_functions(folder):
             self.file = info["file"]
             for side in ("pre", "post"):
                 if side not in files:
@@ -436,14 +441,22 @@ def _offset(file_code, function_code):
 
 
 def learn(inputs, out):
-    """Learn the rules with the current select.py, as `select` does, into the benchmark folder."""
+    """Learn the rules with the current select.py, as `select` does, into the benchmark folder.
+    Reused while the learning code and the collected fixes are the same."""
     src, saved = inputs.scan_dir / "src", inputs.select_dir / "exits.json"
     if src.is_dir():
         exits = csyntax.exit_names(src)
     else:
         exits = json.loads(saved.read_text()) if saved.exists() else []
-    select(inputs.collect_dir, out, exits)
-    return json.loads((out / "patterns.json").read_text())
+    collected = sorted((inputs.collect_dir / "analyzer" / "final").glob("*/info.json"))
+    key = _sha(Path(select_stage.__file__).read_bytes(), Path(csyntax.__file__).read_bytes(),
+               json.dumps(exits), *(part for p in collected for part in (p.parent.name, p.read_bytes())))
+    patterns, marker = out / "patterns.json", out / "patterns.key"
+    if not (patterns.exists() and marker.exists() and marker.read_text() == key):
+        log.info("Learning rules from %d fixes", len(collected))
+        select_stage.select(inputs.collect_dir, out, exits)
+        marker.write_text(key)
+    return json.loads(patterns.read_text())
 
 
 def run(inputs, out, context="near", lock=None):
@@ -518,8 +531,9 @@ def cross_bug(fix, earlier, versions):
 
 
 def load_gate(path):
-    """{rule id: gate row}, for ranking and scanning. Compare rule_hash(rule) with the row's
-    before trusting it: ids are renumbered when learning changes."""
+    """{rule id: gate row}, for ranking and scanning. Use a row only if its rule_hash equals
+    rule_hash(rule): ids are renumbered when learning changes, and one CVE can have several rules
+    of the same type for the same callee. A rule without a usable row is untested."""
     return {row["rule"]: row for row in json.loads(Path(path).read_text())}
 
 
@@ -528,7 +542,9 @@ def summary(gate, cross):
     fixes = {}
     for row in gate:
         fixes[row["cve"]] = fixes.get(row["cve"], False) or row["pass"]
-    return {"rules": len(gate), "pass": sum(r["pass"] for r in gate), "cves": len(fixes),
+    outcomes = Counter(r["outcome"] for r in gate)
+    return {"rules": len(gate), "pass": outcomes["pass"], "fail": outcomes["fail"],
+            "untested": outcomes["untested"], "cves": len(fixes),
             "cves_pass": sum(fixes.values()),
             "reasons": dict(Counter(r["reason"] for r in gate if not r["pass"]).most_common()),
             "cross_usable": sum(bool(r["usable_rules"]) for r in cross),
@@ -557,19 +573,20 @@ def compare(old, new):
 
 def report(results):
     """A short readable table. results: {project name: (gate rows, cross rows)}."""
-    lines = [f"{'project':24} {'rules':>5} {'pass':>4} {'CVEs':>5} {'pass':>4}   "
-             f"cross-bug: {'usable':>6} {'found':>5} {'by passing rule':>15}"]
+    lines = [f"{'project':24} {'rules':>5} {'pass':>4} {'fail':>4} {'untested':>8}  {'CVEs':>4} {'pass':>4} "
+             f"  cross-bug: {'usable':>6} {'found':>5} {'by passing rule':>15}"]
     totals, reasons = Counter(), Counter()
     for name, (gate, cross) in results.items():
         s = summary(gate, cross)
         reasons.update(s.pop("reasons"))
         totals.update(s)
         lines.append(_row(name, s))
-    lines += [_row("total", totals), "", "why rules fail:"]
+    lines += [_row("total", totals), "", "why rules fail or could not be tested:"]
     lines += [f"  {count:4}  {why}" for why, count in reasons.most_common()]
     return "\n".join(lines)
 
 
 def _row(name, s):
-    return (f"{name:24} {s['rules']:5} {s['pass']:4} {s['cves']:5} {s['cves_pass']:4}   "
-            f"           {s['cross_usable']:6} {s['cross_found']:5} {s['cross_found_by_passing_rule']:15}")
+    return (f"{name:24} {s['rules']:5} {s['pass']:4} {s['fail']:4} {s['untested']:8}  "
+            f"{s['cves']:4} {s['cves_pass']:4}              "
+            f"{s['cross_usable']:6} {s['cross_found']:5} {s['cross_found_by_passing_rule']:15}")
