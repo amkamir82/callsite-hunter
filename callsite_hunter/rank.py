@@ -17,6 +17,8 @@ import json
 import re
 from collections import Counter, defaultdict
 
+from . import bench
+
 CONFIDENCE_Z = 1.96  # 95%
 SHOWN_PER_CALLEE = 5  # the first 50 places are shared by at least ten callees
 
@@ -71,14 +73,13 @@ def fuzzing_results(findings, targets):
 
 
 def failed_rules(gate, patterns):
-    """Rules the benchmark showed to fail on their own fix (rows of its gate.json). A rule it
-    could not test, or that was learned differently since, is not held back."""
-    def problem(rule):
-        return rule.get("cve"), rule.get("type"), rule.get("callee")
-
-    current = {p["id"]: problem(p) for p in patterns}
-    return {row["rule"] for row in gate if row["pass"] is False and current.get(row["rule"]) == problem(row)
-            and not row.get("reason", "").startswith("site not found")}
+    """Rules that missed the very bug they were learned from (rows of the benchmark's gate.json).
+    Not held back: rules it could not test, rules that changed since, and rules that still report
+    a call after the fix, since the fix itself may be incomplete."""
+    current = {p["id"]: bench.rule_hash(p) for p in patterns}
+    return {row["rule"] for row in gate if row["outcome"] == "fail"
+            and current.get(row["rule"]) == row["rule_hash"]
+            and not row["reason"].startswith("still flagged after")}
 
 
 def count_sites(sites):
