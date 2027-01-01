@@ -215,7 +215,7 @@ def cmd_verify(args):
 def cmd_scan(args):
     workspace = Workspace(Project.parse(args.project), args.workdir)
     if not (workspace.select_dir / "patterns.json").exists():
-        raise ValueError(f"no patterns in {workspace.select_dir}; run `select` first")
+        print("No learned patterns (run `select` for them); using the built-in rule only")
     commit, summary, findings = scan(workspace, refresh=args.refresh)
     print(f"\n{workspace.project} at {commit[:12]}:")
     print(f"  {'pattern':18} type callee                 sites  ok  find weak skip")

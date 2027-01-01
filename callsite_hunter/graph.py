@@ -386,12 +386,15 @@ def _dominators(entry, succ, pred):
     return Dominators(entry, order, idom)
 
 
-def iterate(path):
-    """The functions of an exported graph, one at a time (the file has one per line)."""
+def iterate(path, part=0, parts=1):
+    """The functions of an exported graph, one at a time (the file has one per line). With
+    parts, only every parts-th function, so that several processes can share the work."""
     with open(path) as f:
-        for line in f:
-            if line.strip():
-                yield Method(json.loads(line))
+        for number, line in enumerate(f):
+            if number % parts == part and line.strip():
+                method = Method(json.loads(line))
+                method.number = number
+                yield method
 
 
 def load(path):

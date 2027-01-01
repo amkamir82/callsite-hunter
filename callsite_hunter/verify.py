@@ -30,6 +30,7 @@ from collections import defaultdict
 
 from . import csyntax, fuzz, harness, probe
 from .backends import joern
+from .scan import build_cpg
 
 log = logging.getLogger(__name__)
 EVIDENCE_PER_FINDING = 3
@@ -45,6 +46,8 @@ def call_graph(workspace, commit):
     script = hashlib.sha256(joern.EXPORT_SCRIPT.read_bytes()).hexdigest()[:16]
     wanted = {"commit": commit, "exporter": script}
     if not path.exists() or not meta.exists() or json.loads(meta.read_text()) != wanted:
+        if not (out / "cpg.bin").exists():  # a scan without learned rules needs no graph
+            build_cpg(workspace, commit)
         log.info("Exporting the call graph")
         joern.export(out / "cpg.bin", [], path, out / "joern.log", mode="callgraph")
         meta.write_text(json.dumps(wanted) + "\n")
@@ -134,7 +137,8 @@ def prepare(workspace, selected=None, inject=False):
     source of each harness."""
     scan, out = workspace.scan_dir, workspace.verify_dir
     findings = json.loads((scan / "findings.json").read_text())
-    patterns = {p["id"]: p for p in json.loads((workspace.select_dir / "patterns.json").read_text())}
+    learned = workspace.select_dir / "patterns.json"
+    patterns = {p["id"]: p for p in json.loads(learned.read_text())} if learned.exists() else {}
     exits = workspace.select_dir / "exits.json"
     csyntax.set_exits(json.loads(exits.read_text()) if exits.exists() else [])
     commit = (scan / "src.commit").read_text().strip()
@@ -150,7 +154,7 @@ def prepare(workspace, selected=None, inject=False):
     for number, finding in enumerate(findings, 1):
         if selected and number not in selected:
             continue
-        own = [patterns[p] for p in dict.fromkeys(finding["patterns"])]
+        own = [patterns[p] for p in dict.fromkeys(finding["patterns"]) if p in patterns]
         target = {"finding": number, "file": finding["file"], "line": finding["line"],
                   "function": finding["function"], "callee": finding["callee"],
                   "code": finding["code"], "type": finding["type"],

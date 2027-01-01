@@ -7,18 +7,24 @@ patterns learned in stage 2.
 4. Check each call site against each pattern for that callee (see match.py).
 """
 
+import gc
 import hashlib
 import json
 import logging
+import multiprocessing
+import os
 import re
 import shutil
 import subprocess
 from collections import Counter
 
-from . import csyntax, git, graph, match, values
+from . import csyntax, git, graph, match, shortread, values
 from .backends import joern
 
 log = logging.getLogger(__name__)
+
+MAX_PROCESSES = 6  # each may copy part of the callee definitions
+SMALL_GRAPH = 20_000_000  # bytes; below this, starting processes takes longer than matching
 
 
 def prepare_source(workspace):
@@ -36,26 +42,34 @@ def prepare_source(workspace):
     return commit
 
 
-def build_graph(workspace, commit, callees, refresh=False):
-    """Build the CPG and export the functions that call the callees; reuse earlier results.
-    Returns the path of the exported graph (one function per line)."""
+def build_cpg(workspace, commit, refresh=False):
+    """Build the code property graph, or reuse the one of this commit. Returns what was built."""
     out = workspace.scan_dir
-    cpg, exported, meta_path, log_path = out / "cpg.bin", out / "graph.jsonl", out / "graph.meta.json", \
-        out / "joern.log"
+    cpg, meta_path = out / "cpg.bin", out / "graph.meta.json"
     meta = json.loads(meta_path.read_text()) if meta_path.exists() else {}
     defines = joern.feature_flags(out / "src")
     if refresh or meta.get("commit") != commit or meta.get("defines") != defines or not cpg.exists():
         log.info("Building the code property graph of %s with %d feature flags on (takes a few minutes)",
                  commit[:12], len(defines))
         cpg.unlink(missing_ok=True)
-        joern.parse(out / "src", cpg, log_path, defines)
+        joern.parse(out / "src", cpg, out / "joern.log", defines)
         meta = {"commit": commit, "defines": defines}
+        meta_path.write_text(json.dumps(meta) + "\n")
+    return meta
+
+
+def build_graph(workspace, commit, callees, refresh=False):
+    """Export the functions that call the callees; reuse earlier results. Returns the path of
+    the exported graph (one function per line)."""
+    out = workspace.scan_dir
+    exported, meta_path = out / "graph.jsonl", out / "graph.meta.json"
+    meta = build_cpg(workspace, commit, refresh)
     script = hashlib.sha256(joern.EXPORT_SCRIPT.read_bytes()).hexdigest()[:16]
     if refresh or meta.get("callees") != sorted(callees) or meta.get("exporter") != script \
             or not exported.exists():
         log.info("Exporting functions that call %d functions", len(callees))
         (out / "graph.json").unlink(missing_ok=True)  # the older, single-document format
-        joern.export(cpg, callees, exported, log_path)
+        joern.export(out / "cpg.bin", callees, exported, out / "joern.log")
         meta.update(callees=sorted(callees), exporter=script)
     meta_path.write_text(json.dumps(meta) + "\n")
     return exported
@@ -96,13 +110,41 @@ def pointer_targets(src, functions):
 
 
 def scan(workspace, refresh=False):
-    """Match every call of a pattern's callee. Big projects export hundreds of MB of graph, so
-    callers are read and matched one at a time; only callee definitions stay in memory."""
-    patterns = json.loads((workspace.select_dir / "patterns.json").read_text())
-    if not patterns:
-        raise ValueError("stage 2 found no patterns; nothing to scan for")
+    """Check the latest code against the learned patterns and the built-in rule, which needs no
+    CVE. Writes sites.json, findings.json and summary.tsv."""
+    learned = workspace.select_dir / "patterns.json"
+    patterns = json.loads(learned.read_text()) if learned.exists() else []
     workspace.scan_dir.mkdir(parents=True, exist_ok=True)
     commit = prepare_source(workspace)
+    sites, summary = match_patterns(workspace, commit, patterns, refresh) if patterns else ([], [])
+    built_in = shortread.scan(workspace.scan_dir / "src")
+    sites += built_in
+    summary += _built_in_summary(built_in)
+
+    findings = _merge_sites([s for s in sites if s["verdict"] in ("finding", "weak")])
+    out = workspace.scan_dir
+    (out / "sites.json").write_text(json.dumps(sites, indent=1) + "\n")
+    (out / "findings.json").write_text(json.dumps(findings, indent=1) + "\n")
+    (out / "summary.tsv").write_text(
+        "pattern\ttype\tcallee\tsites\tok\tfinding\tweak\tskip\n"
+        + "".join("\t".join(map(str, (pid, t, callee, sum(c.values()), c["ok"], c["finding"],
+                                        c["weak"], c["skip"]))) + "\n"
+                  for pid, t, callee, c in summary))
+    return commit, summary, findings
+
+
+def _built_in_summary(sites):
+    """Rows of the summary for the built-in rule: the functions it has a finding for."""
+    counts = {}
+    for site in sites:
+        counts.setdefault((site["pattern"], site["type"], site["callee"]), Counter())[site["verdict"]] += 1
+    return [(*rule, c) for rule, c in sorted(counts.items()) if c["finding"] or c["weak"]]
+
+
+def match_patterns(workspace, commit, patterns, refresh=False):
+    """Match every call of a pattern's callee; returns (sites, summary). Big projects export
+    hundreds of MB of graph, so callers are read and matched one at a time; only callee
+    definitions stay in memory."""
     callees = {p["callee"] for p in patterns}
     type_one = {p["callee"] for p in patterns if p["type"] == "I"}
     exported = build_graph(workspace, commit, callees, refresh)
@@ -137,41 +179,63 @@ def scan(workspace, refresh=False):
         definitions.add(prepare(m))
 
     # pass 2: match the callers
-    sites, counts = [], {p["id"]: Counter() for p in patterns}
-    order = {p["id"]: i for i, p in enumerate(patterns)}
-    for m in graph.iterate(exported):
-        if not any(m.calls(c) for c in callees):
-            continue
-        prepare(m)
-        m.entry_ranges = callers.of(m)
-        for pattern in patterns:
-            callee = definitions(pattern["callee"])
-            for call in m.calls(pattern["callee"]):
-                verdict = match.check(m, call, pattern, callee, definitions)
-                counts[pattern["id"]][verdict["verdict"]] += 1
-                sites.append({
-                    "pattern": pattern["id"], "cve": pattern["cve"], "type": pattern["type"],
-                    "callee": pattern["callee"], "file": m.file, "line": m.node(call).get("line"),
-                    "function": m.name, "code": m.code(call),
-                    "learned_from": _learned_from(pattern, m),
-                    **verdict,
-                })
+    def match_part(part, parts):
+        rows = []
+        for m in graph.iterate(exported, part, parts):
+            if any(m.calls(c) for c in callees):
+                prepare(m)
+                m.entry_ranges = callers.of(m)
+                rows += [(m.number, row) for row in _match_method(m, patterns, definitions)]
+        return rows
+
+    parts = min(MAX_PROCESSES, os.cpu_count() or 1) if exported.stat().st_size > SMALL_GRAPH else 1
+    rows = sorted(_in_processes(match_part, parts), key=lambda r: r[0])  # the same order every time
+    sites = [row for _, row in rows]
+    counts, order = {p["id"]: Counter() for p in patterns}, {p["id"]: i for i, p in enumerate(patterns)}
+    for site in sites:
+        counts[site["pattern"]][site["verdict"]] += 1
     sites.sort(key=lambda s: (order[s["pattern"]], s["file"], s["line"] or 0))
     summary = []
     for pattern in patterns:
         _deviance(sites, pattern, counts[pattern["id"]])
         summary.append((pattern["id"], pattern["type"], pattern["callee"], counts[pattern["id"]]))
+    return sites, summary
 
-    findings = _merge_sites([s for s in sites if s["verdict"] in ("finding", "weak")])
-    out = workspace.scan_dir
-    (out / "sites.json").write_text(json.dumps(sites, indent=1) + "\n")
-    (out / "findings.json").write_text(json.dumps(findings, indent=1) + "\n")
-    (out / "summary.tsv").write_text(
-        "pattern\ttype\tcallee\tsites\tok\tfinding\tweak\tskip\n"
-        + "".join("\t".join(map(str, (pid, t, callee, sum(c.values()), c["ok"], c["finding"],
-                                        c["weak"], c["skip"]))) + "\n"
-                  for pid, t, callee, c in summary))
-    return commit, summary, findings
+
+def _match_method(m, patterns, definitions):
+    """The calls in one function, each checked against the patterns for its callee."""
+    for pattern in patterns:
+        callee = definitions(pattern["callee"])
+        for call in m.calls(pattern["callee"]):
+            yield {"pattern": pattern["id"], "cve": pattern["cve"], "type": pattern["type"],
+                   "callee": pattern["callee"], "file": m.file, "line": m.node(call).get("line"),
+                   "function": m.name, "code": m.code(call),
+                   "learned_from": _learned_from(pattern, m),
+                   **match.check(m, call, pattern, callee, definitions)}
+
+
+def _in_processes(work, parts):
+    """The joined results of work(part, parts) for every part, each in its own process. They are
+    forked, so they share what is in memory; a failing part fails the whole."""
+    if parts == 1:
+        return work(0, 1)
+    global _WORK
+    _WORK = work
+    gc.collect()
+    gc.freeze()  # the collector would otherwise touch, and so copy, all shared memory
+    try:
+        with multiprocessing.get_context("fork").Pool(parts) as pool:
+            return [r for rows in pool.starmap(_run_part, [(i, parts) for i in range(parts)]) for r in rows]
+    finally:
+        gc.unfreeze()
+        _WORK = None
+
+
+_WORK = None  # what the forked processes run
+
+
+def _run_part(part, parts):
+    return _WORK(part, parts)
 
 
 def _note_result_test(m, pattern):
@@ -257,9 +321,10 @@ def _merge_sites(sites):
         key = (site["file"], site["line"], site["code"], site["status"])
         if key in merged:
             merged[key]["patterns"].append(site["pattern"])
-            merged[key]["cves"].append(site["cve"])
+            merged[key]["cves"] += [site["cve"]] if site["cve"] else []
         else:
-            merged[key] = {**site, "patterns": [site["pattern"]], "cves": [site["cve"]]}
+            merged[key] = {**site, "patterns": [site["pattern"]],
+                           "cves": [site["cve"]] if site["cve"] else []}
             del merged[key]["pattern"], merged[key]["cve"]
     return list(merged.values())
 
