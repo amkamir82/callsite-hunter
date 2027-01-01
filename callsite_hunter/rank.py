@@ -116,7 +116,8 @@ def set_aside(sites, project):
 def measure(finding, counts, failed=()):
     """Add the finding's score: its strongest rule among those that pass their own fix. An
     unchecked call is compared with calls that check at all, a doubtful one with sound checks."""
-    rules = [p for p in finding["patterns"] if p not in failed]
+    # a rule carried over to a similar function (`CVE-1#1~name`) is as good as its original
+    rules = [p for p in finding["patterns"] if p.split("~")[0] not in failed]
     best = (0.0, 0, 0)
     for pattern in rules or finding["patterns"]:
         c = counts[pattern]
@@ -209,6 +210,8 @@ def reason(finding):
         text = f"held back: the rule fails on its own fix; {text}"
     if doubtful(finding):
         text += "; a check is there but may not be enough"
+    if finding.get("similar_to"):
+        text += f"; rule carried over from {finding['similar_to']['callee']}()"
     if finding.get("harm_reason"):
         text += f"; {finding['harm_reason']}"
     if finding.get("built_if"):

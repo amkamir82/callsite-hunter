@@ -18,7 +18,7 @@ import shutil
 import subprocess
 from collections import Counter
 
-from . import csyntax, git, graph, match, shortread, values
+from . import csyntax, family, git, graph, match, shortread, values
 from .backends import joern
 
 log = logging.getLogger(__name__)
@@ -116,6 +116,7 @@ def scan(workspace, refresh=False):
     patterns = json.loads(learned.read_text()) if learned.exists() else []
     workspace.scan_dir.mkdir(parents=True, exist_ok=True)
     commit = prepare_source(workspace)
+    patterns += family.carried_over(patterns, workspace.scan_dir / "src") if patterns else []
     sites, summary = match_patterns(workspace, commit, patterns, refresh) if patterns else ([], [])
     built_in = shortread.scan(workspace.scan_dir / "src")
     sites += built_in
@@ -211,6 +212,7 @@ def _match_method(m, patterns, definitions):
                    "callee": pattern["callee"], "file": m.file, "line": m.node(call).get("line"),
                    "function": m.name, "code": m.code(call),
                    "learned_from": _learned_from(pattern, m),
+                   **({"similar_to": pattern["similar_to"]} if "similar_to" in pattern else {}),
                    **match.check(m, call, pattern, callee, definitions)}
 
 
@@ -290,6 +292,7 @@ def _helpers_in_conditions(m, types):
 
 MIN_DEVIANTS = 5
 MIN_JUDGED = 10  # with fewer judged call sites there is no "usual" way to call the callee
+MIN_FOLLOW = 0.6  # of the calls of a similar function: no fix says that the rule holds for it
 
 
 def _deviance(sites, pattern, counts):
@@ -301,7 +304,10 @@ def _deviance(sites, pattern, counts):
     unsure = [s for s in own if s["verdict"] == "weak" and s.get("guard_status") == "unknown"]
     deviants = [s for s in own if s["verdict"] in ("finding", "weak") and s not in unsure]
     follow, broken = counts["ok"], len(deviants)
-    if broken < MIN_DEVIANTS or follow + broken + len(unsure) < MIN_JUDGED or follow >= broken:
+    if "similar_to" in pattern:
+        if follow >= MIN_FOLLOW * (follow + broken):
+            return
+    elif broken < MIN_DEVIANTS or follow + broken + len(unsure) < MIN_JUDGED or follow >= broken:
         return
     for site in deviants + unsure:
         site["original"] = {"verdict": site["verdict"], "status": site["status"]}
