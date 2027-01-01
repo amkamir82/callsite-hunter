@@ -110,3 +110,13 @@ int grid(char *b, size_t w, size_t h) { if (w > 4000 || h > 4000) return -1; fil
 int roomy(char *b, size_t n) { if (n > ANY_SIZE) return -1; fill(b, n); return 0; }
 int call_grid(char *b, size_t w, size_t h) { if (grid(b, w, h) < 0) return -1; return 0; }
 int call_roomy(char *b, size_t n) { if (roomy(b, n) < 0) return -1; return 0; }
+
+/* a check that comes too late */
+struct box *make_box(void);
+void open_box(struct box *x);
+void box_checked(void) { struct box *x = make_box(); if (x == NULL) return; open_box(x); }
+void box_checked_late(void) { struct box *x = make_box(); open_box(x); if (x == NULL) return; use(1); }
+void box_next_round(int n) {
+  struct box *x = NULL;
+  while (n-- > 0) { if (x == NULL) { x = make_box(); x->length = 1; } }
+}

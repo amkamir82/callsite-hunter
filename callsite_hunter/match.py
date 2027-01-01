@@ -220,7 +220,7 @@ def _own_limit(m, call):
                     if found and not _is_loop_condition(m, found[1])
                     and _has_order(m, u, found[1])), None)
     if limited is not None:
-        return Verdict("skip", "limited", check=_shown(m, limited), guard_status="unknown",
+        return Verdict("weak", "limited", check=_shown(m, limited), guard_status="unknown",
                        detail="the rule is about a value without any limit; this one has a limit, "
                               "which is not compared with the fix's")
     if not any(_is_size_use(m, u) for u in uses):
@@ -376,6 +376,11 @@ def _check_stored(m, call, assignment, pattern, root=None):
             verdicts.append(_compare(m, call, use, cond[1], pattern, variable=var))
     ok = [v for v in verdicts if v["verdict"] == "ok"]
     if ok:
+        early = _used_before_check(m, assignment, uses, var, pattern)
+        if early is not None:
+            return Verdict("finding", "stored-unchecked", variable=var, guard_status="none",
+                           detail=f"{var} is checked, but `{m.code(_statement_of(m, early))[:80]}` (line "
+                                  f"{m.node(early).get('line')}) can use it before")
         return ok[0]
     counted = _used_as_count(m, uses)
     want_to = (pattern["check"].get("compared_to") or {})
@@ -398,6 +403,34 @@ def _check_stored(m, call, assignment, pattern, root=None):
                        detail=f"stored in {var} but never used")
     return Verdict("finding", "stored-unchecked", guard_status="none",
                    detail=f"stored in {var} and used without a check")
+
+
+def _used_before_check(m, assignment, uses, var, pattern):
+    """A use of a pointer that may be NULL, reached from the assignment past every test of it. In a
+    loop the test may only come in the next round."""
+    want = rules.result_requirement(pattern, m.constants)
+    if want is None or want.operator != "==" or want.number != 0 or "NULL" not in want.text:
+        return None
+    nodes = _value_nodes(m, uses, var)
+    tests = {p for u in nodes for found in [m.enclosing_condition(u)] if found
+             for p in branch_points(m, found[1])}
+    region, stack = set(), list(m.succ.get(assignment, []))
+    while stack:
+        node = stack.pop()
+        if node in region or node in tests:
+            continue
+        region.add(node)
+        stack.extend(m.succ.get(node, []))
+    for use in nodes:
+        parent, child = m.value_parent(use)
+        if m.enclosing_condition(use) is None and m.cfg_node(use) in region and parent is not None \
+                and m.node(parent)["label"] == "CALL" and (
+                    not m.is_operator(parent) or m.node(parent).get("name") in DEREFERENCES
+                    and m.arguments(parent)[0] == child):
+            return use
+    return None
+
+
 
 
 def _value_nodes(m, uses, var):
@@ -784,6 +817,7 @@ ARITHMETIC = {"<operator>.addition", "<operator>.subtraction", "<operator>.multi
               "<operator>.division", "<operator>.shiftLeft", "<operator>.assignmentPlus",
               "<operator>.assignmentMinus", "<operator>.assignmentMultiplication"}
 INDEXING = {"<operator>.indexAccess", "<operator>.indirectIndexAccess"}
+DEREFERENCES = INDEXING | {"<operator>.indirection", "<operator>.indirectFieldAccess"}
 
 
 def _is_loop_condition(m, root):
@@ -1113,8 +1147,7 @@ def check_arguments(m, call, pattern, callee=None, lookup=None):
                               + (" (possible values: {} to {})".format(*unproven["possible"])
                                  if "possible" in unproven else ""))
     if "limited" in statuses:
-        # not ok: whether that limit is the right one is another question than the rule's
-        return Verdict("skip", "limited", arguments=results, guard_status="unknown",
+        return Verdict("weak", "limited", arguments=results, guard_status="unknown",
                        detail="the rule is about a value without any limit; this one has a limit, "
                               "which is not compared with the fix's")
     if "callee" in statuses:

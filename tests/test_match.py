@@ -63,7 +63,7 @@ class MatchTest(unittest.TestCase):
                                             "fill", "get", "store_limit", "store_same", "store_null",
                                             "store_by_pointer", "grid", "roomy", "too_large",
                                             "too_large_loose", "reserve", "memcpy", "read_count", "read_char",
-                                            "small_only", "one_unknown", "in_table", "shared_function"],
+                                            "make_box", "small_only", "one_unknown", "in_table", "shared_function"],
                      cls.tmp / "graph.jsonl", cls.tmp / "joern.log")
         cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.jsonl")}
         constants = joern.constant_macros(src)
@@ -253,7 +253,7 @@ class MatchTest(unittest.TestCase):
 
     def test_a_clamp_at_a_local_limit(self):
         rule = fill_rule("(len > avail)", callee="memcpy", index=2, kind="clamp")
-        self.assertVerdict("room_any_limit", rule, "skip", "limited")
+        self.assertVerdict("room_any_limit", rule, "weak", "limited")
         self.assertVerdict("room_no_limit", rule, "finding", "missing-guard")
         self.assertVerdict("room_made_for_it", rule, "ok", "safe-value")
         self.assertVerdict("room_after_start", rule, "ok", "safe-value")
@@ -265,8 +265,16 @@ class MatchTest(unittest.TestCase):
             "compared_to": {"kind": "expression", "text": "size_of(file)"}}}
         self.assertVerdict("count_as_size", rule, "finding", "stored-unchecked")
         self.assertVerdict("count_as_data", rule, "skip", "no-risky-use")
-        self.assertVerdict("count_limited", rule, "skip", "limited")
+        self.assertVerdict("count_limited", rule, "weak", "limited")
         self.assertVerdict("count_in_table", rule, "finding", "stored-unchecked")
+
+    def test_a_check_after_the_use_is_too_late(self):
+        rule = {"type": "I", "callee": "make_box", "check": {
+            "value": {"kind": "return"}, "polarity": "failure", "operator": "==",
+            "compared_to": {"kind": "expression", "text": "(struct box *) NULL"}}}
+        self.assertVerdict("box_checked", rule, "ok", "checked")
+        self.assertVerdict("box_checked_late", rule, "finding", "stored-unchecked")
+        self.assertVerdict("box_next_round", rule, "finding", "stored-unchecked")
 
     def test_a_test_of_something_computed_is_no_test(self):
         rule = {"type": "I", "callee": "read_char", "check": {
