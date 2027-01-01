@@ -119,6 +119,10 @@ class PlaceTest(unittest.TestCase):
         second = bench.find_call(m, "a.c", bench.Place(3, "read_it(b, n)", "read_it", 1))
         self.assertNotEqual(first[1], second[1])
 
+    def test_function_code_with_leading_empty_lines(self):
+        self.assertEqual(bench._offset("int a;\nint b;\nint f(void);\n", "int f(void);\n"), 2)
+        self.assertEqual(bench._offset("int a;\nint b;\nint f(void);\n", "\n\nint f(void);\n"), 0)
+
     def test_missing_call(self):
         self.assertEqual(places("other(b);", CHECKED), [("load", None, bench.Place(3, "read_it(b, n)",
                                                                                    "read_it"))])
