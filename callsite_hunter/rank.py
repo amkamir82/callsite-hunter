@@ -50,14 +50,24 @@ def load(workspace):
     findings = json.loads((scan / "findings.json").read_text())
     sites = json.loads((scan / "sites.json").read_text())
     counts = count_sites(sites)
-    targets = _load(workspace.verify_dir / "targets.json", [])
-    errors = {t["finding"] for t in targets if t.get("verdict") == "memory-error"}
+    targets = fuzzing_results(findings, _load(workspace.verify_dir / "targets.json", []))
     failed = failed_rules(_load(workspace.dir / "bench" / "gate.json", []),
                           _load(workspace.select_dir / "patterns.json", []))
     for number, finding in enumerate(findings, 1):
-        finding.update(project=workspace.project.name, finding=number, error_seen=number in errors)
+        finding.update(project=workspace.project.name, finding=number, fuzzing=targets.get(number))
+        finding["error_seen"] = (finding["fuzzing"] or {}).get("verdict") == "memory-error"
         measure(finding, counts, failed)
     return findings, set_aside(sites, workspace.project.name)
+
+
+def fuzzing_results(findings, targets):
+    """Finding number -> its result from stage 5. Matched by the call itself: numbers change when
+    the scan runs again, and a result must not go to another finding."""
+    def call(row):
+        return row["file"], row["line"], row["code"]
+
+    by_call = {call(t): t for t in targets}
+    return {n: by_call[call(f)] for n, f in enumerate(findings, 1) if call(f) in by_call}
 
 
 def failed_rules(gate, patterns):

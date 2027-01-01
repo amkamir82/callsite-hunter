@@ -70,14 +70,13 @@ def gather(workspace, boxes):
     rules the scan set aside."""
     scan, src = workspace.scan_dir, workspace.scan_dir / "src"
     findings, aside = rank.load(workspace)
-    targets = {t["finding"]: t for t in _load(workspace.verify_dir / "targets.json", [])}
     errors = _load(workspace.verify_dir / "other-errors.json", [])
     cves = cve_details(workspace)
     from .verify import call_graph  # exported once by Joern and cached in 3-scan/
     graph = call_graph(workspace, (scan / "src.commit").read_text().strip())
     exposed = exposed_functions(src, graph)
 
-    items = [finding_item(src, f["finding"], f, targets.get(f["finding"]), cves, exposed) for f in findings]
+    items = [finding_item(src, f["finding"], f, f["fuzzing"], cves, exposed) for f in findings]
     items += [error_item(src, error, exposed) for error in errors]
     for item in items:
         item["project"] = workspace.project.name

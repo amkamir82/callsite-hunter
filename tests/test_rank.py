@@ -9,8 +9,8 @@ from callsite_hunter.workspace import Project, Workspace
 
 def finding(callee, line, score=0.5, project="a/a", **more):
     return {"project": project, "finding": line, "callee": callee, "file": "lib/x.c", "line": line,
-            "function": "read_header", "verdict": "finding", "score": score, "follow": 9, "judged": 10,
-            "context": None, **more}
+            "function": "read_header", "code": "get(x)", "verdict": "finding",
+            "score": score, "follow": 9, "judged": 10, "context": None, **more}
 
 
 def sites(pattern, ok=0, unchecked=0, weak=0):
@@ -37,6 +37,11 @@ class ScoreTest(unittest.TestCase):
         f = self.measured(both, {"P#2"})
         self.assertEqual((f["follow"], f["rule_failed"]), (1, False))
         self.assertTrue(self.measured(both, {"P#1", "P#2"})["rule_failed"])
+
+    def test_fuzzing_results_follow_the_call_not_its_number(self):
+        found = [{"file": "x.c", "line": n, "code": "get()"} for n in (5, 9)]
+        targets = [{"file": "x.c", "line": 9, "code": "get()", "finding": 1, "verdict": "memory-error"}]
+        self.assertEqual(rank.fuzzing_results(found, targets), {2: targets[0]})
 
     def test_rules_the_benchmark_failed(self):
         def row(rule, ok, reason, callee="get"):
