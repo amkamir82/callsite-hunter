@@ -1,59 +1,145 @@
 """Stage 4, triage: put the static findings (stage 3) and the fuzzing results (stage 5) together,
-suggest a decision for each and write a review for a person to confirm.
+in the order a person should read them, and write a review page to decide on.
 
 Items:
   findings  call sites from the scan, with what fuzzing showed about them (if verify ran)
   errors    sanitizer errors fuzzing found elsewhere: bugs no pattern predicted
 
-Suggested decisions, as in the pipeline: `vulnerability` (report privately for a CVE), `bug`
-(report as an issue), `ignore`, or `needs-verify` (fuzz it, or write its harness, first).
-A decision written into triage.json by hand is kept when triage runs again.
+The order comes from rank.py. Each item also gets a suggested next step: `vulnerability` (report
+privately for a CVE), `bug` (report as an issue), `ignore`, or `needs-verify`. A call is never
+suggested for `ignore` because fuzzing did not trigger it: that shows nothing about its safety.
+
+The decision is a person's: `real`, `guarded`, `harmless` or `unclear`, written into the boxes of
+review.md or into triage.json (`decision`, `confidence`, `notes`). Later runs keep it, also when
+the scan no longer reports the call.
 """
 
 import hashlib
 import json
+import logging
 import re
 from pathlib import Path
 
-from . import csyntax, harness
+from . import csyntax, harness, rank
+from . import review as page
 
+log = logging.getLogger(__name__)
 EXCERPT_LINES = 4
-# a "never hit" counts as evidence only after this much fuzzing (seconds x instances)
+TOP = 50  # findings that get a full page; the others are listed with their reason
+# after this much fuzzing (seconds x instances) of a condition that never happened, reading the
+# code tells more than fuzzing longer. It is no evidence that the call is safe.
 ENOUGH_FUZZING = 3600
 WRITE_ERRORS = ("heap-buffer-overflow", "stack-buffer-overflow", "global-buffer-overflow",
                 "heap-use-after-free", "double-free", "use-after-poison", "dynamic-stack-buffer-overflow")
-RANK = {"vulnerability": 0, "bug": 1, "needs-verify": 2, "ignore": 3}
 
 
-def triage(workspace):
-    scan, out = workspace.scan_dir, workspace.triage_dir
-    src = scan / "src"
-    findings = json.loads((scan / "findings.json").read_text())
-    verify_dir = workspace.verify_dir
-    targets = _load(verify_dir / "targets.json", [])
-    errors = _load(verify_dir / "other-errors.json", [])
+def triage(workspace, top=TOP):
+    """Triage one project. Returns its items in reading order."""
+    path = workspace.triage_dir / "review.md"
+    boxes = page.read_boxes(path)
+    items, evidence, aside = gather(workspace, boxes)
+    _check_boxes(boxes, items, path)
+    items = arrange(items)
+    _save(workspace, items)
+    path.write_text(review(workspace.project.name, items, {workspace.project.name: evidence}, aside, top))
+    return items
+
+
+def triage_projects(workspaces, out, top=TOP):
+    """Triage several projects and write one ranking and one review page for all, in out/."""
+    path = Path(out) / "review.md"
+    boxes = page.read_boxes(path)
+    items, evidences, aside = [], {}, []
+    for workspace in workspaces:
+        found, evidences[workspace.project.name], rules = gather(workspace, boxes)
+        items += found
+        aside += rules
+    _check_boxes(boxes, items, path)
+    for workspace in workspaces:  # first save every decision, then replace the pages
+        _save(workspace, arrange([i for i in items if i["project"] == workspace.project.name]))
+    items = arrange(items)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    findings = [i["ranked"] for i in items if i["source"] == "scan" and not i.get("gone")]
+    (path.parent / "ranking.md").write_text(rank.listing(findings, aside))
+    path.write_text(review(", ".join(evidences), items, evidences, aside, top))
+    return items
+
+
+def gather(workspace, boxes):
+    """A project's items with the decisions made so far, the evidence for its pages, and the
+    rules the scan set aside."""
+    scan, src = workspace.scan_dir, workspace.scan_dir / "src"
+    findings, aside = rank.load(workspace)
+    errors = _load(workspace.verify_dir / "other-errors.json", [])
     cves = cve_details(workspace)
     from .verify import call_graph  # exported once by Joern and cached in 3-scan/
     graph = call_graph(workspace, (scan / "src.commit").read_text().strip())
     exposed = exposed_functions(src, graph)
 
-    by_number = {t["finding"]: t for t in targets}
-    items = []
-    for number, finding in enumerate(findings, 1):
-        items.append(finding_item(src, number, finding, by_number.get(number), cves, exposed))
-    for error in errors:
-        items.append(error_item(src, error, exposed))
-
-    out.mkdir(parents=True, exist_ok=True)
-    previous = {i["id"]: i for i in _load(out / "triage.json", [])}
+    items = [finding_item(src, f["finding"], f, f["fuzzing"], cves, exposed) for f in findings]
+    items += [error_item(src, error, exposed) for error in errors]
     for item in items:
-        old = previous.get(item["id"], {})
-        item["decision"] = old.get("decision")
-        item["notes"] = old.get("notes", "")
-    items.sort(key=lambda i: (RANK[i["decision"] or i["suggested"]["decision"]], -i["score"]))
-    (out / "triage.json").write_text(json.dumps(items, indent=1) + "\n")
-    (out / "review.md").write_text(review(workspace, items))
-    return items
+        item["project"] = workspace.project.name
+    previous = {i["id"]: i for i in _load(workspace.triage_dir / "triage.json", [])}
+    for (project, item_id), decided in boxes.items():
+        if project == workspace.project.name and item_id in previous:
+            previous[item_id].update(decided)
+    items += [{**old, "project": workspace.project.name} for old in carry_over(items, previous)]
+    return items, page.Evidence(workspace, graph, findings), aside
+
+
+def carry_over(items, previous):
+    """Copy a person's decisions to the new items. An item whose line moved is matched by its
+    code. Returns the decided items that are not reported any more, marked `gone`."""
+    def place(item):
+        return item["source"], item["file"], item["function"], item.get("code"), item["title"]
+
+    left = {k: old for k, old in previous.items() if old.get("decision") or old.get("notes")}
+    pairs = [(item, left.pop(item["id"], None)) for item in items]
+    new_places = [place(item) for item, old in pairs if not old]
+    old_places = {}
+    for old in left.values():
+        old_places.setdefault(place(old), []).append(old)
+    for item, old in pairs:
+        same = old_places.get(place(item), [])
+        if not old and len(same) == 1 and new_places.count(place(item)) == 1:
+            old = left.pop(same[0]["id"])
+        old = old or {}
+        item["decision"], item["notes"] = old.get("decision"), old.get("notes", "")
+        item["confidence"] = old.get("confidence")
+    return [{**old, "gone": True} for old in left.values()]
+
+
+def arrange(items):
+    """Errors fuzzing saw (facts, not predictions), then findings by rank, then decided items
+    the scan no longer reports."""
+    findings = [i for i in items if i["source"] == "scan" and not i.get("gone")]
+    for item in findings:
+        item["ranked"]["decision"] = item["decision"]
+        item["ranked"]["item"] = item
+    ordered = [f.pop("item") for f in rank.order([i["ranked"] for i in findings])]
+    for item in ordered:
+        item["reason"], item["score"] = item["ranked"]["reason"], item["ranked"]["score"]
+    errors = [i for i in items if i["source"] != "scan" and not i.get("gone")]
+    for item in errors:
+        item["reason"] = "seen, not predicted: fuzzing stopped on this error"
+    errors.sort(key=lambda i: i["decision"] in ("guarded", "harmless", "ignore"))
+    return errors + ordered + [i for i in items if i.get("gone")]
+
+
+def _save(workspace, items):
+    workspace.triage_dir.mkdir(parents=True, exist_ok=True)
+    kept = [{k: v for k, v in i.items() if k != "ranked"} for i in items]
+    (workspace.triage_dir / "triage.json").write_text(json.dumps(kept, indent=1) + "\n")
+
+
+def _check_boxes(boxes, items, path):
+    """Never replace a page while something a person wrote on it has no item to go to."""
+    known = {(i["project"], i["id"]) for i in items if i.get("decision") or i.get("notes")}
+    lost = [f"{project} {item}" for project, item in boxes if (project, item) not in known]
+    if lost:
+        raise ValueError(f"{path}: no item for the decision on {', '.join(lost)}; "
+                         "move it to triage.json or empty the box")
 
 
 # ---------------------------------------------------------------- items
@@ -64,11 +150,13 @@ def finding_item(src, number, finding, target, cves, exposed):
         "source": "scan", "finding": number, "file": finding["file"], "line": finding["line"],
         "function": finding["function"], "code": finding["code"],
         "title": f"{finding['callee']}() call {finding['status'].replace('-', ' ')}",
-        "static": {k: finding.get(k) for k in ("type", "verdict", "status", "detail", "arguments", "check")
+        "static": {k: finding.get(k) for k in ("type", "verdict", "status", "detail", "arguments", "check",
+                                                    "guard_status", "handled_by")
                    if finding.get(k) is not None},
         "cves": [cves.get(c, {"id": c}) for c in finding["cves"]],
         "exposure": _exposure(finding["function"], exposed),
         "excerpt": excerpt(src, finding["file"], finding["line"]),
+        "ranked": finding,
     }
     if target and "verdict" in target:
         item["fuzzing"] = {k: target.get(k) for k in (
@@ -78,7 +166,6 @@ def finding_item(src, number, finding, target, cves, exposed):
     if finding["type"] == "I":
         item["impact"] = call_impact(src, finding)
     item["suggested"] = suggest_finding(item)
-    item["score"] = _score(item)
     return item
 
 
@@ -98,7 +185,6 @@ def error_item(src, error, exposed):
         "impact": value_uses(src, file, line) if file else {},
     }
     item["suggested"] = suggest_error(item)
-    item["score"] = _score(item)
     return item
 
 
@@ -124,15 +210,17 @@ def suggest_finding(item):
         return {"decision": "bug",
                 "reason": f"the condition happens ({fz['hit_by']} inputs) and the code goes on; "
                           "no memory error seen: check what the value does next"}
+    if verdict == "reached-untested" or verdict == "reached" and not (fz.get("probe") or {}).get("condition"):
+        return {"decision": "needs-verify",
+                "reason": f"the call ran ({fz['reached_by']} inputs), but there was no condition to test, so "
+                          "fuzzing says nothing about it: read the code"}
     if verdict == "reached":
         effort = _effort(fz)
-        if effort >= ENOUGH_FUZZING:
-            return {"decision": "ignore",
-                    "reason": f"reached by {fz['reached_by']} inputs in {_duration(effort)} of fuzzing; "
-                              "the condition never happened"}
+        advice = "read the code, longer fuzzing is unlikely to tell more" if effort >= ENOUGH_FUZZING \
+            else "fuzz longer or read the code"
         return {"decision": "needs-verify",
-                "reason": f"reached, the condition never happened, but after only {_duration(effort)} "
-                          "of fuzzing: run longer"}
+                "reason": f"reached by {fz['reached_by']} inputs, the condition not seen in "
+                          f"{_duration(effort)} of fuzzing; that does not show the call is safe: {advice}"}
     if verdict == "not-reached":
         return {"decision": "needs-verify",
                 "reason": "the fuzzer never ran the call: better seeds or a closer harness"}
@@ -149,18 +237,6 @@ def suggest_error(item):
         return {"decision": "bug", "reason": kind}
     return {"decision": "bug", "reason": f"undefined behaviour from input; check whether the value "
                                          f"reaches a size or an index: {kind}"}
-
-
-def _score(item):
-    """Higher first within a decision: exposure to input, how bad the original CVEs were, how
-    often fuzzing saw it."""
-    score = 0.0
-    if item.get("exposure", {}).get("from_input"):
-        score += 5
-    score += max([c.get("cvss") or 0 for c in item.get("cves", [])], default=0)
-    fz = item.get("fuzzing") or {}
-    score += min(5, (fz.get("hit_by") or 0) + (item.get("error", {}).get("inputs") or 0)) / 5
-    return round(score, 2)
 
 
 # ---------------------------------------------------------------- evidence helpers
@@ -245,7 +321,7 @@ def value_uses(src, file, line, limit=8):
     path = src / file
     if not path.is_file():
         return {}
-    lines = path.read_text(errors="replace").splitlines()
+    lines = page.source_lines(path)
     if not 0 < line <= len(lines):
         return {}
     m = re.match(r"\s*([\w>.\-\[\]]+?)\s*[-+*/|&^]?=[^=]", lines[line - 1])
@@ -267,7 +343,7 @@ def excerpt(src, file, line, around=EXCERPT_LINES):
     path = src / file
     if not path.is_file() or not line:
         return ""
-    lines = path.read_text(errors="replace").splitlines()
+    lines = page.source_lines(path)
     start, end = max(1, line - around), min(len(lines), line + around)
     return "\n".join(f"{'>' if i == line else ' '}{i:5} {lines[i - 1]}" for i in range(start, end + 1))
 
@@ -306,56 +382,87 @@ def _load(path, default):
     return json.loads(Path(path).read_text()) if Path(path).exists() else default
 
 
-# ---------------------------------------------------------------- the review
+# ---------------------------------------------------------------- the review page
 
-def review(workspace, items):
-    out = [f"# Triage of {workspace.project}", "",
+def review(title, items, evidences, aside, top=TOP):
+    out = [f"# Triage of {title}", "",
            "PRIVATE: may describe unfixed vulnerabilities. Do not publish or commit.", "",
-           "Edit `decision` (vulnerability / bug / ignore / needs-verify) and `notes` in "
-           "triage.json; they are kept when triage runs again.", "",
-           "| # | Item | Where | Suggested | Decision |", "|---|---|---|---|---|"]
-    for i, item in enumerate(items, 1):
-        out.append(f"| {i} | {item['title']} | `{item['file']}:{item['line']}` | "
+           f"Read from the top. The first {top} items have a full page below. Fill in the box of each: the",
+           "`decision` is real, guarded (name the exact guard), harmless (say why) or unclear (say what is",
+           "missing); `confidence` is high, medium or low; `evidence` may take several lines. Run triage",
+           "again to save the boxes to triage.json.", "",
+           "| # | Item | Where | Why here | Next step | Decision |", "|---|---|---|---|---|---|"]
+    present = [i for i in items if not i.get("gone")]
+    gone = [i for i in items if i.get("gone")]
+    for n, item in enumerate(present, 1):
+        out.append(f"| {n} | {_name(item)} | `{item['file']}:{item['line']}` | {item['reason']} | "
                    f"{item['suggested']['decision']} | {item['decision'] or '—'} |")
-    for i, item in enumerate(items, 1):
-        out += ["", f"## {i}. {item['title']} ({item['id']})", "",
-                f"- **Where:** `{item['file']}:{item['line']}` in `{item['function']}()`"]
-        exposure = item.get("exposure") or {}
-        if exposure.get("from_input"):
-            out.append(f"- **Input:** reachable from `{exposure['entry']}`, which takes untrusted bytes")
-        elif exposure:
-            out.append("- **Input:** not reachable from a buffer entry or harness (by the call graph)")
+    out += ["", *rank.aside_table(aside)]
+    if gone:
+        out += ["", "## Decided earlier, no longer reported by the scan", ""]
+        for i in gone:
+            out.append(f"- {_name(i)} `{i['file']}:{i['line']}`: {i['decision'] or 'no decision'}; "
+                       f"{i.get('notes', '')}")
+    for n, item in enumerate(present[:top], 1):
+        out += ["", f"## {n}. {_name(item)}", "",
+                f"- **Where:** `{item['file']}:{item['line']}` in `{item['function']}()`",
+                f"- **Why here:** {item['reason']}"]
         if item["source"] == "scan":
-            st = item["static"]
-            out.append(f"- **Scan:** {st.get('verdict')} / {st.get('status')}: {st.get('detail', '')}")
-            for c in item["cves"]:
-                cvss = f"CVSS {c['cvss']}" if c.get("cvss") else "no CVSS"
-                out.append(f"- **Learned from {c['id']}** ({cvss}; {', '.join(c.get('cwe', []))}): "
-                           f"{(c.get('description') or '')[:300]}")
-            fz = item.get("fuzzing")
-            if fz and fz.get("reached_by") is not None:
-                out.append(f"- **Fuzzing:** {fz['verdict']}: reached by {fz['reached_by']} of {fz['inputs']} "
-                           f"inputs, condition hit by {fz['hit_by']} ({_duration(_effort(fz))}); probe: "
-                           f"`{(fz.get('probe') or {}).get('condition')}`")
-                for e in fz.get("errors") or []:
-                    out.append(f"  - {e['kind']} at `{e['where']}` ({e['count']} inputs)")
-                if fz.get("evidence"):
-                    out.append(f"  - inputs: {', '.join(fz['evidence'])} (in 5-verify/)")
-            elif fz:
-                out.append(f"- **Fuzzing:** {fz.get('note')}")
-            imp = item.get("impact") or {}
-            if imp.get("unused") or imp.get("used"):
-                out.append(f"- **After the call:** used: {', '.join(imp['used']) or 'none'}; "
-                           f"never used: {', '.join(imp['unused']) or 'none'}")
+            out += [*_finding_facts(item), "", *evidences[item["project"]].sections(item)]
         else:
-            e = item["error"]
-            out.append(f"- **Fuzzing found:** {e['kind']} ({e['inputs']} inputs, harness `{e['harness']}`)")
-            out.append("- **Stack:** " + " ← ".join(f"`{f}`" for f, _ in e["frames"][:5]))
-            imp = item.get("impact") or {}
-            if imp.get("assigned"):
-                out.append(f"- **The value** goes to `{imp['assigned']}`, used on {imp['uses']} other lines "
-                           f"of the file: {', '.join(map(str, imp['used_at']))}")
-            out.append(f"- **Inputs:** {', '.join(item['evidence'])} (in 5-verify/)")
-        out += [f"- **Suggested:** {item['suggested']['decision']}: {item['suggested']['reason']}", "",
-                "```c", item["excerpt"], "```"]
+            out += [*_error_facts(item), "", *page.fenced(item["excerpt"])]
+        out += ["", "**Decision**", "", *page.box(item["project"], item)]
     return "\n".join(out) + "\n"
+
+
+def _name(item):
+    number = f"#{item['finding']}" if item["source"] == "scan" else f" {item['id']}"
+    return f"{item.get('project', '')}{number}: {item['title']}"
+
+
+def _finding_facts(item):
+    st, fz, imp = item["static"], item.get("fuzzing"), item.get("impact") or {}
+    out = [f"- **Scan:** {st.get('verdict')} / {st.get('status')}: {st.get('detail', '')}"]
+    if st.get("guard_status"):
+        out.append(f"- **Guard:** {st['guard_status']}")
+    if st.get("handled_by"):
+        out.append(f"- **Maybe handled by:** {st['handled_by']}")
+    for c in item["cves"]:
+        cvss = f"CVSS {c['cvss']}" if c.get("cvss") else "no CVSS"
+        out.append(f"- **Learned from {c['id']}** ({cvss}; {', '.join(c.get('cwe', []))}): "
+                   f"{(c.get('description') or '')[:300]}")
+    out.append(_input_fact(item))
+    if fz and fz.get("reached_by") is not None:
+        condition = (fz.get("probe") or {}).get("condition")
+        tested = f"condition `{condition}` hit by {fz['hit_by']}" if condition else "no condition was tested"
+        out.append(f"- **Fuzzing:** {fz['verdict']}: reached by {fz['reached_by']} of {fz['inputs']} "
+                   f"inputs, {tested} ({_duration(_effort(fz))})")
+        for e in fz.get("errors") or []:
+            out.append(f"  - {e['kind']} at `{e['where']}` ({e['count']} inputs)")
+        if fz.get("evidence"):
+            out.append(f"  - inputs: {', '.join(fz['evidence'])} (in 5-verify/)")
+    elif fz:
+        out.append(f"- **Fuzzing:** {fz.get('note')}")
+    if imp.get("unused") or imp.get("used"):
+        out.append(f"- **After the call:** used: {', '.join(imp['used']) or 'none'}; "
+                   f"never used: {', '.join(imp['unused']) or 'none'}")
+    return [*out, f"- **Next step:** {item['suggested']['decision']}: {item['suggested']['reason']}"]
+
+
+def _error_facts(item):
+    e, imp = item["error"], item.get("impact") or {}
+    out = [f"- **Fuzzing found:** {e['kind']} ({e['inputs']} inputs, harness `{e['harness']}`)",
+           "- **Stack:** " + " ← ".join(f"`{f}`" for f, _ in e["frames"][:5]), _input_fact(item)]
+    if imp.get("assigned"):
+        out.append(f"- **The value** goes to `{imp['assigned']}`, used on {imp['uses']} other lines "
+                   f"of the file: {', '.join(map(str, imp['used_at']))}")
+    return [*out, f"- **Inputs:** {', '.join(item['evidence'])} (in 5-verify/)",
+            f"- **Next step:** {item['suggested']['decision']}: {item['suggested']['reason']}"]
+
+
+def _input_fact(item):
+    exposure = item.get("exposure") or {}
+    if exposure.get("from_input"):
+        return f"- **Input:** reachable from `{exposure['entry']}`, which takes untrusted bytes"
+    return ("- **Input:** no path from a harness or buffer entry in the call graph. Weak evidence: calls "
+            "through pointers are often missing from it")
