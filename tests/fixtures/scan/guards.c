@@ -94,3 +94,12 @@ static int in_table(char *b, size_t n) { fill(b, n); return 0; }
 void table_caller(struct box *x, char *b) { x->other = in_table; in_table(b, 10); }
 void shared_function(char *b, size_t n) { fill(b, n); }
 void shared_caller(char *b) { shared_function(b, 10); }
+
+/* tests of something computed from a value are no tests of the value */
+int read_char(const byte *p);
+int is_blank(int c);
+void char_end_tested(const byte *p) { int c = read_char(p); if (c == -1) return; use(c); }
+void char_other_tested(const byte *p) { int c = read_char(p); if (c == 9) use(1); use(c); }
+void char_class_tested(const byte *p) { int c = read_char(p); if (is_blank(c)) return; use(c); }
+void char_bit_tested(const byte *p) { int c = read_char(p); if ((c & 1) == 0) return; use(c); }
+void count_in_table(const byte *p, int *table) { size_t n = read_count(p); use(*(table + n)); }

@@ -20,6 +20,7 @@ from .graph import ADDRESS_OF, ASSIGNMENT, norm
 from .values import COMPARISONS, RULES_OUT, SWAPPED
 
 NOT = "<operator>.logicalNot"
+LOGICAL = {"<operator>.logicalAnd", "<operator>.logicalOr"}
 TERM_OPERATORS = {"<operator>.fieldAccess", "<operator>.indirectFieldAccess",
                   "<operator>.indirectIndexAccess", "<operator>.indexAccess", "<operator>.indirection"}
 
@@ -254,6 +255,9 @@ def _has_order(m, use, root):
     return op in ("<", ">", "<=", ">=") and (other is None or m.constant_value(other) != 0)
 
 
+INDEX_NAME_RE = re.compile(r"index|offset|position", re.I)  # `set_index(x, n)`: stored to index with
+
+
 def _is_size_use(m, use):
     found = m.enclosing_condition(use)
     if found is not None and _is_loop_condition(m, found[1]):
@@ -265,12 +269,25 @@ def _is_size_use(m, use):
             args = m.arguments(parent)
             if n.get("name") in INDEXING and len(args) > 1 and args[1] == child:
                 return True
-            if not m.is_operator(parent) and csyntax.takes_size(n.get("name") or ""):
+            if n.get("name") == SHAPE_NAMES["+"] and any(
+                    _is_pointer(m, a) for a in args if a != child):  # `table + i`
+                return True
+            if not m.is_operator(parent) and (csyntax.takes_size(n.get("name") or "")
+                                              or INDEX_NAME_RE.search(n.get("name") or "")):
                 return True
         elif n["label"] in ("BLOCK", "CONTROL_STRUCTURE"):
             return False
         child = parent
     return False
+
+
+def _is_pointer(m, nid):
+    """By the declared type of a variable, or of a field of that name."""
+    nid = m.strip(nid)
+    types = {m.node(nid).get("type") or ""}
+    if "FieldAccess" in (m.node(nid).get("name") or "") and m.types is not None:
+        types |= m.types.fields.get(m.code(m.arguments(nid)[-1]), set())
+    return any(t.rstrip().endswith(("*", "]")) for t in types)
 
 
 def _check_return(m, call, pattern):
@@ -353,7 +370,7 @@ def _check_stored(m, call, assignment, pattern, root=None):
     if not uses and m.node(lhs)["label"] == "IDENTIFIER":
         uses = _later_uses(m, assignment, var)
     verdicts = [_compare(m, call, assignment, root, pattern, variable=var)] if root is not None else []
-    for use in uses:
+    for use in _value_nodes(m, uses, var):
         cond = m.enclosing_condition(use)
         if cond is not None:
             verdicts.append(_compare(m, call, use, cond[1], pattern, variable=var))
@@ -381,6 +398,16 @@ def _check_stored(m, call, assignment, pattern, root=None):
                        detail=f"stored in {var} but never used")
     return Verdict("finding", "stored-unchecked", guard_status="none",
                    detail=f"stored in {var} and used without a check")
+
+
+def _value_nodes(m, uses, var):
+    """The uses that are the variable itself. Joern's data flow also gives the expressions around
+    it: for `c == 9` both `c` and the comparison, whose own outcome is no test of c."""
+    found = []
+    for use in uses:
+        inside = [d for d in m.descendants(use) if norm(m.code(d)) == var]
+        found += [d for d in inside or [use] if d not in found]
+    return found
 
 
 def _later_uses(m, start, var):
@@ -468,6 +495,20 @@ def _tested(m, value_node, root):
     return "truth", None
 
 
+def _tests_something_else(m, value_node, root):
+    """Is the value only an input of what the condition tests: `is_space(c)`, `(c & 1) == 0`?"""
+    node = value_node
+    while node != root and node in m.parent:
+        node = m.parent[node]
+        name = m.node(node).get("name")
+        if name in COMPARISONS or name == NOT:
+            return False
+        if m.node(node)["label"] == "CALL" and not m.is_transparent(node) and name != ASSIGNMENT \
+                and name not in LOGICAL:
+            return True
+    return False
+
+
 def _compare(m, call, value_node, root, pattern, variable=None):
     """Does this condition tell the results the fix rejects from the others?"""
     op, other = _tested(m, value_node, root)
@@ -486,6 +527,9 @@ def _compare(m, call, value_node, root, pattern, variable=None):
 
     if want is None:
         return enough()  # the fix only asks whether the value is set
+    if _tests_something_else(m, value_node, root) and not (
+            _is_limit(want) and op in ("<", ">", "<=", ">=")):
+        return unsure("only through something computed from it")
     if want.kind == "argument":
         args, index = m.arguments(call), want.index
         if index >= len(args):

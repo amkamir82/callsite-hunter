@@ -62,7 +62,7 @@ class MatchTest(unittest.TestCase):
         joern.export(cls.tmp / "cpg.bin", ["gdGetBuf", "gdGetWord", "gdMalloc", "sscanf", "create",
                                             "fill", "get", "store_limit", "store_same", "store_null",
                                             "store_by_pointer", "too_large", "too_large_loose", "reserve",
-                                            "memcpy", "read_count", "small_only", "one_unknown",
+                                            "memcpy", "read_count", "read_char", "small_only", "one_unknown",
                                             "in_table", "shared_function"],
                      cls.tmp / "graph.jsonl", cls.tmp / "joern.log")
         cls.methods = {m.name: m for m in graph.load(cls.tmp / "graph.jsonl")}
@@ -261,6 +261,15 @@ class MatchTest(unittest.TestCase):
         self.assertVerdict("count_as_size", rule, "finding", "stored-unchecked")
         self.assertVerdict("count_as_data", rule, "skip", "no-risky-use")
         self.assertVerdict("count_limited", rule, "skip", "limited")
+        self.assertVerdict("count_in_table", rule, "finding", "stored-unchecked")
+
+    def test_a_test_of_something_computed_is_no_test(self):
+        rule = {"type": "I", "callee": "read_char", "check": {
+            "value": {"kind": "return"}, "polarity": "failure", "operator": "==",
+            "compared_to": {"kind": "constant", "text": "-1"}}}
+        self.assertVerdict("char_end_tested", rule, "ok", "checked")
+        for function in ("char_other_tested", "char_class_tested", "char_bit_tested"):
+            self.assertVerdict(function, rule, "weak", "checked-differently")
 
     def test_all_callers_of_a_static_function(self):
         self.assertVerdict("small_only", TOO_LARGE, "ok", "safe-value")
