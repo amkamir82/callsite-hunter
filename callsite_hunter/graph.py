@@ -22,6 +22,7 @@ import json
 import re
 
 ASSIGNMENT = "<operator>.assignment"
+UNKNOWN_ASSIGNMENT = "<operator>.assignmentUnknown"  # ours: writes something we can't see
 ADDRESS_OF = "<operator>.addressOf"
 INDIRECTION = "<operator>.indirection"
 CAST = "<operator>.cast"
@@ -95,12 +96,16 @@ class Method:
         self.parameters = data.get("parameters", [])
         self.entry, self.exit = data["entry"], data["exit"]
         self.nodes = {n["id"]: n for n in data["nodes"]}
+        self._macro_arguments = {}
         self.children, self.parent = {}, {}
         for parent, child in data.get("ast", []):
             self.children.setdefault(parent, []).append(child)
             self.parent[child] = parent
         for kids in self.children.values():
             kids.sort(key=lambda c: self.nodes.get(c, {}).get("order", 0))
+        for nid in self.calls(ASSIGNMENT):  # code Joern can't parse may leave only one side
+            if len(self.arguments(nid)) != 2:
+                self.nodes[nid]["name"] = UNKNOWN_ASSIGNMENT
         self.succ, self.pred = {}, {}
         for a, b in data.get("cfg", []):
             self.succ.setdefault(a, []).append(b)
@@ -113,7 +118,6 @@ class Method:
         self.constants = {}  # the project's constant macros and their values, set by the scan
         self.exits = set()  # names of calls that never return (exit, ERREXIT, ...), set by the scan
         self._dom = None
-        self._macro_arguments = {}
         self.types = None  # the project's declared types (values.Types), set by the scan
         self.values = None  # what values.py worked out about this function
 

@@ -206,6 +206,20 @@ class MatchTest(unittest.TestCase):
         self.assertGuard("out_result", {**GET, "check": check}, "finding", "none")
 
 
+class GraphTest(unittest.TestCase):
+    def test_an_assignment_with_one_side_is_an_unknown_write(self):
+        m = graph.Method({
+            "name": "f", "entry": 1, "exit": 2, "ast": [[3, 4], [5, 6], [5, 7]], "nodes": [
+                {"id": 3, "label": "CALL", "name": graph.ASSIGNMENT, "code": "n = ()"},
+                {"id": 4, "label": "IDENTIFIER", "name": "n", "code": "n", "arg_index": 1},
+                {"id": 5, "label": "CALL", "name": graph.ASSIGNMENT, "code": "k = n"},
+                {"id": 6, "label": "IDENTIFIER", "name": "k", "code": "k", "arg_index": 1},
+                {"id": 7, "label": "IDENTIFIER", "name": "n", "code": "n", "arg_index": 2}]})
+        self.assertEqual(m.calls(graph.ASSIGNMENT), [5])
+        v = values.Values(m, None)
+        self.assertEqual(v._writes, {"n": [3], "k": [5]})
+
+
 class RulesTest(unittest.TestCase):
     def requirement(self, condition, kind="early-exit"):
         rule = fill_rule(condition, kind=kind) if kind == "early-exit" else \
