@@ -134,6 +134,16 @@ callsite-hunter scan libgd/libgd
 | output argument | it is tested before being used as an index, size, loop bound or in arithmetic; copying or overwriting it is not a risky use, and a callee that checks it itself counts |
 | arguments | each checked argument is constant, or a condition *guards* the call: it comes first on every path to the call (dominance) and one of its branches cannot reach the call |
 
+Two things widen the search beyond the exact functions past fixes touched:
+
+- **Short reads, a built-in rule.** It needs no CVE, so a project without one gets findings too: a
+  function that fills a buffer and returns how much it got (`fread`, or the project's own
+  readers), whose count nobody looks at, with a buffer that had no value before and is used after.
+- **Similar functions.** A rule about a returned value is carried over to functions that fail in
+  the same way and share at least two signs with the original: a name one word apart, opposite
+  directions (get/put), the same kinds of parameters, the same calls inside, the same callers.
+  It is dropped when fewer than 60% of the function's own callers follow it.
+
 Precision rules, each covered by tests:
 
 - **Callee summary.** If the callee checks the parameter itself (as `gdImageSetPixel` does with
@@ -153,13 +163,21 @@ Output in `work/<owner>__<repo>/3-scan/`:
 | `findings.json` | call sites that miss the check (`finding`) or check differently (`weak`), with the evidence and the CVEs the rule comes from |
 | `sites.json` | every call site checked, with its verdict and why |
 | `summary.tsv` | per pattern: call sites, ok, findings, weak, skipped |
-| `graph.json`, `cpg.bin` | the exported graph and Joern's code property graph |
+| `graph.jsonl`, `cpg.bin` | the exported graph and Joern's code property graph |
 
 ## Stage 4: triage
 
 ```sh
-callsite-hunter triage libgd/libgd
+callsite-hunter triage libgd/libgd                    # one project
+callsite-hunter triage owner/a owner/b --top 50       # several, ranked together
 ```
+
+**Ranking.** Findings are ordered by how unusual the call is (how many of the function's other
+calls follow the rule, allowing for chance) and by what an unchecked value can do: first the
+values followed as pointers or used as sizes and indexes, then other unchecked calls, then calls
+with a check that may not be enough, then calls whose result nothing uses, then rules that fail
+on their own fix. At most five calls of one function come in a row, every place has a written
+reason, and nothing is hidden.
 
 Puts the scan's findings and the fuzzing results together and suggests what to do with each:
 `vulnerability` (report privately), `bug` (report as an issue), `ignore`, or `needs-verify`.
@@ -176,8 +194,9 @@ For each item it gathers the evidence a reviewer needs:
 - the code around the line.
 
 Sanitizer errors fuzzing found outside any finding are triaged too. The review is written to
-`work/<owner>__<repo>/4-triage/review.md`; record your decisions in `triage.json` (`decision`,
-`notes`), which later runs keep.
+`work/<owner>__<repo>/4-triage/review.md` (for several projects: `work/triage/`), with a page for
+each of the first findings: the original fix, the function, the callee and its other callers. Fill
+in the decision box of each and run triage again; decisions are saved and kept.
 
 ## Stage 5: verify
 
@@ -215,11 +234,24 @@ UndefinedBehaviorSanitizer, in a Docker container with no network access.
 | `reached` | the call ran, the condition never happened: probably safe |
 | `condition-hit` | the condition happens and the code goes on with that value |
 | `memory-error` | a sanitizer error follows the condition |
+| `reached-untested` | the call ran, but the probe had no condition to test |
+| `no-probe`, `no-seeds` | no probe could be placed, or there is no input to start from |
 
 Sanitizer errors that no finding explains are listed too: bugs found on the way.
 Output in `work/<owner>__<repo>/5-verify/`: `targets.json` (verdicts, call chains, probe
 conditions), `other-errors.json`, `evidence/` (inputs that show each result), `harnesses/`,
 `recipe.sh` and `verify.log`.
+
+## Benchmark
+
+```sh
+callsite-hunter bench --inputs work
+```
+
+Measures the tool on the fixes it learned from. **Gate:** each rule must flag the call before its
+fix and be silent after it; rules that fail rank last. **Cross-bug recall:** with rules from
+earlier fixes only, how many later bugs would have been found? `--compare DIR` lists what changed
+against an earlier run.
 
 ## Responsible use
 
