@@ -51,7 +51,7 @@ def build_parser():
     p.add_argument("--top", type=int, default=TOP,
                    help="findings shown with full evidence (default: %(default)s); the rest are listed")
     p.add_argument("--out", metavar="DIR",
-                   help="folder for the page that ranks several projects together (default: <workdir>/triage)")
+                   help="folder for the page on several projects together (default: <workdir>/triage)")
     p = commands.add_parser("verify", help="5. fuzz the findings' call sites to see if the problem happens")
     p.add_argument("project", help="GitHub project, e.g. libgd/libgd")
     p.add_argument("--finding", type=int, action="append", dest="findings",
